@@ -19,14 +19,20 @@ const PACKAGE = "@xprnvd/pi-permission-system";
 const REPOSITORY = "https://github.com/xprnvd/pi-permission-system";
 
 // The monorepo's pnpm-workspace.yaml catalog, resolved to concrete versions.
+// Values as of upstream pi-permission-system-v51.1.1: upstream added
+// @typescript/native (the TypeScript 7 `tsc` binary, aliased to the
+// `typescript` npm package) and moved `typescript` to the TypeScript 6
+// republish, beside biome/rollup/rumdl/vitest bumps. Keep this table in
+// lockstep with the monorepo catalog or the sync fails here, by design.
 const CATALOG = {
-	"@biomejs/biome": "^2.5.11",
+	"@biomejs/biome": "^2.6.8",
 	"@types/node": "^22.15.3",
-	rollup: "^4.63.1",
+	"@typescript/native": "npm:typescript@^7.0.2",
+	rollup: "^4.68.8",
 	"rollup-plugin-dts": "^6.5.1",
-	rumdl: "0.2.24",
-	typescript: "^6.0.3",
-	vitest: "^4.1.11",
+	rumdl: "0.3.5",
+	typescript: "npm:@typescript/typescript6@^6.0.2",
+	vitest: "^5.1.1",
 };
 
 const manifest = JSON.parse(readFileSync(MANIFEST, "utf8"));
