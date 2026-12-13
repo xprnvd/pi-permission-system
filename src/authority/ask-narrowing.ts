@@ -2,7 +2,10 @@ import { suggestBashChainSessionPatterns } from "#src/presentation/pattern-sugge
 import { narrowBashAskPayload } from "#src/presentation/tool-ask-payload";
 import { SessionApproval } from "#src/session/session-approval";
 import type { AskingBashUnit } from "#src/types";
-import type { ForwardedAccessFacts } from "./permission-forwarding";
+import type {
+  ForwardedAccessFacts,
+  ForwardedSessionApproval,
+} from "./permission-forwarding";
 import type { PromptPermissionDetails } from "./permission-prompter";
 
 /**
@@ -29,7 +32,8 @@ export type NarrowedAsk =
  *
  * The narrowed details describe the ask the gate would have raised had the
  * decided units never asked: the first unit left is the value, its own rule
- * the matched rule, and the session option grants a pattern per unit left.
+ * the matched rule, and the session option grants, per unit left, the pattern
+ * the gate chose for it, read from the unit's covered denies.
  * Every field is rewritten only where the original carried it, so a forwarded
  * ask stays forwarded-shaped. Pure over data, so it serves a local ask and one
  * a serving node rebuilt from the wire alike.
@@ -71,30 +75,13 @@ function narrowedDetails(
     accessIntent,
     ...rest
   } = details;
-  const suggestion = suggestBashChainSessionPatterns(
-    remaining.map((unit) => unit.command),
-  );
-  // Narrowing only ever shrinks the session option: an ask that offered none
-  // gains none.
-  const grantable =
-    offeredApproval !== undefined && suggestion.patterns.length > 0;
   return {
     ...rest,
     payload: narrowBashAskPayload(details.payload, remaining),
     ...(accessIntent === undefined
       ? {}
       : { accessIntent: narrowedAccessFacts(accessIntent, head, remaining) }),
-    ...(grantable
-      ? {
-          sessionApproval: SessionApproval.forPatterns(
-            suggestion.surface,
-            suggestion.patterns,
-          ).toForwardedData(),
-        }
-      : {}),
-    ...(grantable && sessionLabel !== undefined
-      ? { sessionLabel: suggestion.label }
-      : {}),
+    ...narrowedSessionOption(offeredApproval, sessionLabel, remaining),
     ...(command === undefined ? {} : { command: head.command }),
     ...(value === undefined
       ? {}
@@ -103,8 +90,50 @@ function narrowedDetails(
 }
 
 /**
- * The access facts of the narrowed ask: the head unit is the value, and the
- * floor is the first one a unit still asking raised, as the gate carries it.
+ * The session option of the narrowed ask: a pattern per unit left, offered only
+ * when the original offered every one of them, and the label for them where
+ * the original carried one (a forwarded ask carries none).
+ */
+function narrowedSessionOption(
+  offeredApproval: ForwardedSessionApproval | undefined,
+  sessionLabel: string | undefined,
+  remaining: readonly AskingBashUnit[],
+): Pick<PromptPermissionDetails, "sessionApproval" | "sessionLabel"> {
+  // Narrowing may run on a serving node, which does not hold the child's rules,
+  // so each unit left keeps the pattern the gate chose from its child-fixed
+  // covered denies: the exact command where its arity pattern covered one.
+  const suggestion = suggestBashChainSessionPatterns(remaining);
+  // Narrowing only ever shrinks the session option: it grants only patterns the
+  // original offered, so an ask that offered none gains none, and a pattern a
+  // unit's facts yield that was offered for no unit (a requester that predates
+  // them, or a forged one) leaves the narrowed ask with no session option.
+  const offered = offeredApproval?.grants ?? [];
+  const grantable =
+    suggestion.patterns.length > 0 &&
+    suggestion.patterns.every((pattern) =>
+      offered.some(
+        (grant) =>
+          grant.surface === suggestion.surface && grant.pattern === pattern,
+      ),
+    );
+  if (!grantable) return {};
+  return {
+    sessionApproval: SessionApproval.forPatterns(
+      suggestion.surface,
+      suggestion.patterns,
+    ).toForwardedData(),
+    ...(sessionLabel === undefined ? {} : { sessionLabel: suggestion.label }),
+  };
+}
+
+/**
+ * The access facts of the narrowed ask: the head unit is the value, and each
+ * unit still asking keeps its own floor.
+ *
+ * The chain-level floor is left out rather than recomputed: it names a floor
+ * that raised the ask, and a unit's floor is the one its `allow` takes, which
+ * may have raised nothing. Nothing reads it while units are listed, and a
+ * narrowed ask always lists at least one.
  */
 function narrowedAccessFacts(
   facts: ForwardedAccessFacts,
@@ -112,11 +141,9 @@ function narrowedAccessFacts(
   remaining: readonly AskingBashUnit[],
 ): ForwardedAccessFacts {
   const { floor: _floor, askingUnits: _askingUnits, ...rest } = facts;
-  const floor = remaining.find((unit) => unit.floor !== undefined)?.floor;
   return {
     ...rest,
     matchValues: [head.command],
-    ...(floor === undefined ? {} : { floor }),
     askingUnits: [...remaining],
   };
 }

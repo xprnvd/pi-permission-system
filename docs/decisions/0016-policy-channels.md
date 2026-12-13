@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-11-16
+amended: 2026-12-02
 ---
 
 # 0016 — Which channels permission policy may enter through
@@ -12,6 +13,8 @@ This decision settles every path by which something that changes a check's outco
 It answers the handoff in ADR 0013 §9 (`docs/decisions/0013-permission-policy-model.md`) and the agent-frontmatter question its §7 left open, changing neither; it amends ADR 0007 (the envelope's cap becomes liftable, §5) and ADR 0012 decision 1 (one in-process mode fact, §6), and each of those records carries a dated entry pointing here.
 It was settled interactively in [#799], in the pattern of ADR 0007, 0011, and 0012: the operator decided at each gate, and each section below records the rejected alternatives beside the decision.
 The decisions are implemented by downstream issues (§ Disposition map); nothing changes in code with this record.
+Amended 2026-11-28 under §3: the install-directory legacy file is no longer detected, and two lost knobs can loosen a gate ([#1126]).
+Amended 2026-12-02 under §1: K5's published `origin` string is replaced by a structured rule origin rather than kept beside an additive field ([#1165]).
 
 ## Context
 
@@ -100,6 +103,22 @@ Every channel, shipped or proposed, is held to seven criteria; a channel that fa
   Every channel takes effect at the next tool call, in both directions.
   The runtime knobs and `commandEffects` move from the per-prompt refresh onto the per-check file stamp the rules already use.
 
+#### Amendment (2026-12-02, [#1165]): the published origin becomes a structured rule origin
+
+K5 kept the published `origin` values stable and sent channel detail through an additive field.
+Settling the package's vocabulary ([#1165], `docs/domain-model.md`) showed that the `origin` string answers three different questions in one value: the scope of a config rule, the layer of a rule no file wrote (`builtin`, `baseline`, `session`), and a rewrite (`fail-closed`, which overwrites the scope the floored rule came from).
+An additive field beside it would have published two names for one fact, a rule's origin.
+
+The published `origin` is replaced instead, by a structured rule origin naming the rule's layer and, for a config rule, its scope and policy file, or, for a session rule, how it was granted (at this node's own prompt, by a forwarded answer, or while serving a subagent's forwarded ask).
+The fail-closed floor becomes a marker on the rule, so a floored rule keeps its origin.
+The universal default's origin is named `default`, the layer it sits in, rather than `builtin`.
+Attribution of a decision to a runtime mode's setter rides the decider (`decidedBy`), which already records auto-approve's, and the decision event reports the setter too.
+
+The string is published in four places, each of which changes: the `origin` field of the `permissions:decision` event, whose type promises no field is removed or renamed without a semver-major release; `PermissionCheckResult.origin` on the service API; the review log's top-level `origin`; and a `rule` decider's `origin` inside `decidedBy`, which also crosses the forwarding wire.
+`/permission-system show` also prints it beside each config rule, for a human reader rather than a consumer.
+A requesting node older than the change rejects a `decidedBy` whose `origin` is not a string, so it records an answer from a newer serving node without its decider; the decision itself is unaffected.
+[#1124] implements this as a breaking change, and the rest of K5 stands: every rule and every rewrite carries provenance the review log and the decision event report.
+
 ### 2. The channel set and its precedence
 
 | Slot | Channel                                                                     | Status                                        |
@@ -122,16 +141,21 @@ Runtime relaxations are not slots: auto-approve is a terminal (§5) and unrestri
 
 - **Project `config.local.json` is admitted at slot 2.5**, hand-authorable, for personal project policy that should not be committed.
   At 2.5 a personal `allow` overrides shared project policy and not an agent definition's restrictions.
+
 - **Pi's `settings.json` is declined** ([#675]).
   Reading this extension's policy from Pi's settings crosses Pi's boundary and defeats this package's schema; it also fails K2, K3, K5, and K7 (platform facts).
+
 - **Ancestor-directory `.pi` configs are declined** ([#1073]); the project is Pi's project, the cwd's `.pi`.
   Measurement 6 shows the cwd's trust would load an untrusted repository's root config from a subdirectory (K4), and `ExtensionAPI` exposes no per-ancestor trust.
   Revisit if Pi resolves ancestor `.pi` resources itself.
+
 - **The legacy files are no longer read.**
   Their detection stays, and the warning becomes "`<path>` is no longer read; move it to `<new path>`".
   No permission rule lives in them, so no deny is lost.
+
 - **Pattern keys gain three named placeholders** ([#1110]): `{runtimeDir}`, `{uid}`, `{cwd}`, expanded at match time like `~`; an unresolvable placeholder matches nothing.
   Arbitrary environment variables in patterns, a `config.js`/`config.ts` file, and an `addRules()` service method are declined (K1, and the constraints below).
+
 - **A downstream policy-source extension point is open.**
   Two shapes go to the [#1073] author: a path provider (`resolve(cwd) → string[]`, files this package reads, validates, protects, and stamps) and a content provider (rule maps); the lean is toward paths.
   Four constraints bind any version and are decided here:
@@ -141,6 +165,16 @@ Runtime relaxations are not slots: auto-approve is a terminal (§5) and unrestri
   4. dynamic relief goes through the authorizer chain (live, per ask, never persisted, envelope-bounded), never through a rule source.
 
   The line is recorded versus live authority (ADR 0007), not human versus code: an extension is fully trusted code, so the boundary protects operator attention, not capability.
+
+#### Amendment (2026-11-28, [#1126]): the install-directory file is not detected
+
+§3 kept the detection of all three legacy files.
+The install-directory `config.json` had not been detected at its real location since 31.1.1: the root it was derived from resolved to `<install dir>/src` once the configuration modules moved under `src/config/`, so the lookup was `<install dir>/src/config.json`.
+Its detection is dropped rather than repaired, along with its `config.resolved` log flag; the two `pi-permissions.jsonc` files are still detected and noticed.
+
+"No deny is lost" holds for rules, which never reached the enforced policy from these files, but not for every knob.
+A legacy `shellTools` entry routed its tool through the `bash` rules, and a legacy `authorizerChain` link could deny an ask that auto-approve would otherwise approve; either stops applying with its file.
+`docs/migration/legacy-to-flat.md#legacy-file-locations`, which each file's notice links, says so; the files are still not read to find out.
 
 ### 4. Write-back
 
@@ -263,14 +297,15 @@ Residuals, accepted and documented:
 
 Breaking on upgrade, each in its implementing issue (§ Disposition map):
 
-| Change                                        | Why it breaks                                                                |
-| --------------------------------------------- | ---------------------------------------------------------------------------- |
-| Auto-approve replaces yolo                    | `yoloMode` key removed, `"yolo"` origin renamed, links now see asks under it |
-| Config denies outrank the session layer       | a session allow that overrode a deny no longer does                          |
-| Self-protection                               | new prompts on agent edits to policy files and relaxed `pi` launches         |
-| Legacy files no longer read                   | their knobs and `commandEffects` vanish                                      |
-| Strict frontmatter `permission:` block        | a malformed block now floors                                                 |
-| Later scope's patterns placed after ([#1108]) | a restated catch-all now overrides earlier specific patterns                 |
+| Change                                                          | Why it breaks                                                                |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Auto-approve replaces yolo                                      | `yoloMode` key removed, `"yolo"` origin renamed, links now see asks under it |
+| Config denies outrank the session layer                         | a session allow that overrode a deny no longer does                          |
+| Self-protection                                                 | new prompts on agent edits to policy files and relaxed `pi` launches         |
+| Legacy files no longer read                                     | their knobs and `commandEffects` vanish                                      |
+| Strict frontmatter `permission:` block                          | a malformed block now floors                                                 |
+| Later scope's patterns placed after ([#1108])                   | a restated catch-all now overrides earlier specific patterns                 |
+| The published origin becomes a structured rule origin ([#1124]) | a consumer matching an `origin` string no longer matches                     |
 
 ## Alternatives considered
 
@@ -366,4 +401,5 @@ Further implementation issues with no dependant: unrestricted (§6, [#1119]), se
 [#1124]: https://github.com/gotgenes/pi-packages/issues/1124
 [#1125]: https://github.com/gotgenes/pi-packages/issues/1125
 [#1126]: https://github.com/gotgenes/pi-packages/issues/1126
+[#1165]: https://github.com/gotgenes/pi-packages/issues/1165
 [#1127]: https://github.com/gotgenes/pi-packages/issues/1127
