@@ -628,6 +628,16 @@ Whether an argument is a path is decided by its shape, so a slash-bearing word t
 When the spelling is what a rule matched, the prompt shows it on a `matched as` line beside the rule, and the review log records it as `matchedSpelling`.
 A session approval still records the command as typed, so approving `rm agent-builds/x` does not cover a later `rm /tmp/agent-builds/x`.
 
+The command a wrapper runs is matched in the same spellings, so `time rm agent-builds/x` is decided by these rules as `rm agent-builds/x` is, and a `deny` reaches `sudo rm agent-builds/x` (see [Fail-closed behavior](#fail-closed-behavior)).
+These exceptions are matched as typed:
+
+- an inline shell's payload (`bash -c 'rm agent-builds/x'`), whose arguments are not resolved;
+- a command run in another directory: one `find -execdir` or `-okdir` runs in each match's directory, and one `fd -C <dir>` (`--base-directory`) runs in `<dir>`;
+- a command line `parallel`, `rush`, `rust-parallel`, or `watch` hands to a shell or a template, whose words are not run as written;
+- the command's name, as for the bare command.
+
+One difference remains: behind a wrapper, the pattern argument of `grep`, `rg`, `sed`, `awk`, and the like is spelled as a path too, which the bare command's is not ([issue #1186](https://github.com/gotgenes/pi-packages/issues/1186)).
+
 A leading environment-variable assignment prefix is stripped before matching, so the rule gates the underlying command rather than the prefix.
 So `AWS_PROFILE=prod aws ec2 …` is matched as `aws ec2 …` — a `aws *` rule applies even though the invocation begins with `AWS_PROFILE=`.
 Prefixes like `PGPASSWORD=` and `KUBECONFIG=` are handled the same way.
@@ -710,6 +720,7 @@ The bash gate fails closed: when in doubt it blocks or prompts, never silently a
   The [three exceptions](#wrapper-transparency) are a wrapper running a pure-reader command, whose direction is provable however unknown its argument feed is; a wrapper that only modifies how a command runs (`time`, `timeout`, `nice`, `stdbuf`, `setsid`), which is decided exactly as the command it runs; and an `env` that names no command at all, which is decided by its own rule.
 - A `deny` on the command a wrapper runs denies the wrapper, for both kinds of wrapper and whatever the wrapper's own rule or a session grant says.
   Under `bash: {"*": "ask", "rm *": "deny"}`, `sudo rm x`, `xargs rm`, `find . -exec rm {} \;`, `time rm x`, and `bash -c 'cd /tmp && rm x'` are all denied, as `rm x` is; an inline shell's payload is read command by command for this.
+  The command a wrapper runs is matched in the [absolute spelling](#bash-surface) of its arguments too, so under `"rm /tmp/agent-builds/*": "deny"`, `cd /tmp && sudo rm agent-builds/x` is denied; an inline shell's payload is matched as typed, since its arguments are not resolved.
   Only a `deny` is read from the command the wrapper runs, so an `allow` there never lifts the floor (only the three exceptions do) and an `ask` there adds nothing to the prompt.
   To let one wrapped command through, allow the command itself (`"rm /tmp/cache/*": "allow"` after `"rm *": "deny"`); the wrapper's floor still asks for it.
   Where the wrapper's own words hide which command runs (`watch cat x \; rm y`, `timeout --sig KILL 5 rm …`, `env -a cat rm x`), nothing is denied this way and the floor still asks.

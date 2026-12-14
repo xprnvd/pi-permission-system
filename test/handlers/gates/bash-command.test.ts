@@ -1206,6 +1206,222 @@ describe("resolveBashCommandCheck: a rule written with an absolute path", () => 
       expect(result.state).toBe("allow");
     });
   });
+
+  describe("denies the command a wrapper runs in its absolute spelling", () => {
+    const policy = { "*": "allow", "rm /tmp/agent-builds/*": "deny" } as const;
+
+    it.each([
+      "fd -C sub -x rm sub/a",
+      "fd -x rm sub/a \\; -C sub",
+      "sudo fd -x rm sub/a \\; -C sub",
+      "time fd -x rm sub/a \\; -C sub",
+      "parallel --wd=sub rm sub/a ::: x",
+    ])(
+      "keeping a relative deny for %s, which may run its command elsewhere",
+      (wrapped) => {
+        const result = decide(
+          { "*": "allow", "rm sub/*": "deny", [`rm ${cwd}/sub/*`]: "allow" },
+          wrapped,
+        );
+        expect(result.state).toBe("deny");
+        expect(result.matchedPattern).toBe("rm sub/*");
+      },
+    );
+
+    it.each([
+      "sudo rm agent-builds/x",
+      "xargs rm agent-builds/x",
+      "time rm agent-builds/x",
+      "time sudo rm agent-builds/x",
+    ])("behind %s", (wrapped) => {
+      const result = decide(policy, `cd /tmp && ${wrapped}`);
+      expect({
+        state: result.state,
+        command: result.command,
+        matchedPattern: result.matchedPattern,
+        matchedSpelling: result.matchedSpelling,
+      }).toEqual({
+        state: "deny",
+        command: wrapped,
+        matchedPattern: "rm /tmp/agent-builds/*",
+        matchedSpelling: "rm /tmp/agent-builds/x",
+      });
+    });
+
+    it("but not for a command find runs in each match's directory", () => {
+      // `-execdir` runs `rm sub/a` beside each match, so the working
+      // directory's absolute spelling names a different file; `-exec` runs
+      // it here, so the later absolute allow lifts the deny as for `rm sub/a`.
+      const lifted = {
+        "*": "allow",
+        "rm sub/*": "deny",
+        [`rm ${cwd}/sub/*`]: "allow",
+      } as const;
+      const elsewhere = decide(lifted, "find . -execdir rm sub/a \\;");
+      expect(elsewhere.state).toBe("deny");
+      expect(elsewhere.matchedPattern).toBe("rm sub/*");
+      const here = decide(lifted, "find . -exec rm sub/a \\;");
+      expect(here.state).toBe("ask");
+      expect(here.matchedPattern).toBe("<indirection-bash-wrapper>");
+    });
+
+    it("and lifts it where a later absolute allow lifts the bare command's", () => {
+      const lifted = {
+        "*": "allow",
+        "rm agent-builds/*": "deny",
+        "rm /tmp/agent-builds/*": "allow",
+      } as const;
+      expect(decide(lifted, "cd /tmp && rm agent-builds/x").state).toBe(
+        "allow",
+      );
+      expect(decide(lifted, "cd /tmp && time rm agent-builds/x").state).toBe(
+        "allow",
+      );
+      const floored = decide(lifted, "cd /tmp && sudo rm agent-builds/x");
+      expect(floored.state).toBe("ask");
+      expect(floored.matchedPattern).toBe("<indirection-bash-wrapper>");
+    });
+
+    describe("matching a pattern-first command's pattern as typed", () => {
+      const patterned = {
+        "*": "allow",
+        "sed s/a/*": "deny",
+        [`sed ${cwd}/*`]: "allow",
+      } as const;
+
+      it("for the bare command, whose collector skips the pattern", () => {
+        expect(decide(patterned, "sed s/a/b/ f").state).toBe("deny");
+      });
+
+      // A wrapper's arguments are collected as plain arguments, so the
+      // pattern of a pattern-first command behind it is spelled as a path
+      // (#1186).
+      it.fails("behind a wrapper, as for the bare command", () => {
+        expect(decide(patterned, "time sed s/a/b/ f").state).toBe("deny");
+      });
+    });
+
+    it("but not inside an inline shell's payload, whose words are unresolved", () => {
+      const result = decide(policy, "cd /tmp && bash -c 'rm agent-builds/x'");
+      expect(result.state).toBe("ask");
+      expect(result.matchedPattern).toBe("<opaque-bash-wrapper>");
+    });
+  });
+
+  it.each([
+    "fd -x cat b/a \\; -C sub",
+    "sudo fd -x cat b/a \\; -C sub",
+    "time fd -x cat b/a \\; -C sub",
+  ])(
+    "asks for a reader %s runs in another directory, as the bare reader asks",
+    (command) => {
+      // `cat` is a pure reader, so the wrapper resolves by its rule; behind
+      // `-C sub` it reads `sub/b/a`, which the working directory's absolute
+      // spelling would misname.
+      const result = decide(
+        { "*": "allow", "cat *": "ask", [`cat ${cwd}/b/a`]: "allow" },
+        command,
+      );
+      expect(result.state).toBe("ask");
+      expect(result.matchedPattern).toBe("cat *");
+    },
+  );
+
+  it.each(["time rm x \\; /etc/passwd", "timeout 5 rm x + /etc/passwd"])(
+    "denies the whole command %s runs, past a word only find or fd ends on",
+    (command) => {
+      const result = decide({ "*": "allow", "rm *passwd": "deny" }, command);
+      expect(result.state).toBe("deny");
+      expect(result.matchedPattern).toBe("rm *passwd");
+    },
+  );
+
+  describe("decides an execution modifier's command in its absolute spelling", () => {
+    it.each([
+      "time rm agent-builds/x",
+      "timeout 5 rm agent-builds/x",
+      "nice -n 5 rm agent-builds/x",
+    ])("asking for %s on the absolute ask", (wrapped) => {
+      const result = decide(
+        { "*": "allow", "rm /tmp/agent-builds/*": "ask" },
+        `cd /tmp && ${wrapped}`,
+      );
+      expect({
+        state: result.state,
+        command: result.command,
+        matchedPattern: result.matchedPattern,
+        matchedSpelling: result.matchedSpelling,
+        floorExemption: result.floorExemption,
+      }).toEqual({
+        state: "ask",
+        command: wrapped,
+        matchedPattern: "rm /tmp/agent-builds/*",
+        matchedSpelling: "rm /tmp/agent-builds/x",
+        floorExemption: "execution-modifier",
+      });
+    });
+
+    describe("under an absolute allow after the broader ask", () => {
+      const policy = {
+        "*": "allow",
+        "rm *": "ask",
+        "rm /tmp/agent-builds/*": "allow",
+      } as const;
+
+      it("allowing it, as the bare command is allowed", () => {
+        const result = decide(policy, "cd /tmp && time rm agent-builds/x");
+        expect(result.state).toBe("allow");
+        expect(decide(policy, "cd /tmp && rm agent-builds/x").state).toBe(
+          "allow",
+        );
+      });
+
+      it("keeping the floor on a wrapper that is not exempt", () => {
+        const result = decide(policy, "cd /tmp && sudo rm agent-builds/x");
+        expect(result.state).toBe("ask");
+        expect(result.matchedPattern).toBe("<indirection-bash-wrapper>");
+      });
+
+      it("asking for a glob, which is matched as typed", () => {
+        const result = decide(policy, "cd /tmp && time rm agent-builds/*");
+        expect(result.state).toBe("ask");
+        expect(result.matchedPattern).toBe("rm *");
+      });
+    });
+
+    describe("spelling no command name the bare command leaves as typed", () => {
+      it.each([
+        ["./deploy.sh prod", { "./deploy.sh *": "ask", "/tmp/*": "allow" }],
+        ["src --help", { "src *": "ask", [`${cwd}/*`]: "allow" }],
+      ] as const)(
+        "so time %s asks as the bare command does",
+        (inner, rules) => {
+          const policy: Record<string, PermissionState> = {
+            "*": "allow",
+            ...rules,
+          };
+          const prefix = inner.startsWith("./") ? "cd /tmp && " : "";
+          const bare = decide(policy, `${prefix}${inner}`);
+          const wrapped = decide(policy, `${prefix}time ${inner}`);
+          expect(bare.state).toBe("ask");
+          expect({
+            state: wrapped.state,
+            matchedPattern: wrapped.matchedPattern,
+          }).toEqual({ state: "ask", matchedPattern: bare.matchedPattern });
+        },
+      );
+    });
+
+    it("never relieves an ask on the wrapper's own text", () => {
+      const result = decide(
+        { "*": "ask", "cd *": "allow", "rm /tmp/agent-builds/*": "allow" },
+        "cd /tmp && time rm agent-builds/x",
+      );
+      expect(result.state).toBe("ask");
+      expect(result.command).toBe("time rm agent-builds/x");
+      expect(result.matchedPattern).toBe("*");
+    });
+  });
 });
 
 describe("resolveBashCommandCheck: the floor that raised an ask", () => {
@@ -1418,7 +1634,9 @@ describe("resolveBashCommandCheck: the units a chain leaves asking", () => {
           command: "time rm builds/x",
           spellings: [`time rm ${cwd}/builds/x`],
           matchedPattern: "rm *",
-          executedCommands: [{ command: "rm builds/x" }],
+          executedCommands: [
+            { command: "rm builds/x", spellings: [`rm ${cwd}/builds/x`] },
+          ],
         },
       ]);
     });
