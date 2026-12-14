@@ -22,11 +22,11 @@ import {
   makeGateRunner,
   makeTcc,
 } from "#test/helpers/gate-fixtures";
-import { createInMemoryManager } from "#test/helpers/manager-harness";
+import { createInMemoryGlobalManager } from "#test/helpers/manager-harness";
 
-type Permission = NonNullable<
-  NonNullable<Parameters<typeof createInMemoryManager>[0]>["global"]
->["permission"];
+type Permission = Parameters<
+  typeof createInMemoryGlobalManager
+>[0]["permission"];
 
 neutralizeSubagentEnvHints();
 
@@ -37,7 +37,7 @@ neutralizeSubagentEnvHints();
 function sessionApprovingGate(permission: Permission) {
   const rules = new SessionRules();
   const resolver = new PermissionResolver(
-    createInMemoryManager({ global: { permission } }),
+    createInMemoryGlobalManager({ permission }),
     rules,
   );
   const escalate = vi.fn<AskEscalator["escalate"]>().mockResolvedValue({
@@ -47,8 +47,8 @@ function sessionApprovingGate(permission: Permission) {
   });
   const { runner } = makeGateRunner({
     resolve: (intent) => resolver.resolve(intent),
-    recordSessionApproval: (approval) => {
-      rules.recordSessionApproval(approval);
+    recordSessionApproval: (approval, grantedBy) => {
+      rules.recordSessionApproval(approval, grantedBy);
     },
     escalate,
   });
@@ -151,7 +151,7 @@ const allowAssignments: Authorizer["authorize"] = (details) => {
 function gateWithAssignmentLink(permission: Permission) {
   const rules = new SessionRules();
   const resolver = new PermissionResolver(
-    createInMemoryManager({ global: { permission } }),
+    createInMemoryGlobalManager({ permission }),
     rules,
   );
   const registry = new AuthorizerRegistry();
@@ -174,12 +174,15 @@ function gateWithAssignmentLink(permission: Permission) {
   selection.activate(makeLocalCtx());
   const { runner } = makeGateRunner({
     resolve: (intent) => resolver.resolve(intent),
-    recordSessionApproval: (approval) => {
-      rules.recordSessionApproval(approval);
+    recordSessionApproval: (approval, grantedBy) => {
+      rules.recordSessionApproval(approval, grantedBy);
     },
     escalate: (details) => selection.escalate(details),
   });
-  const pipeline = new ToolCallGatePipeline(resolver, makeGateInputs());
+  // The policy's deny coverage, as the composition root wires it.
+  const pipeline = new ToolCallGatePipeline(resolver, makeGateInputs(), {
+    denyCoverage: resolver,
+  });
   const run = (command: string) =>
     pipeline.evaluate(
       makeTcc({ toolName: "bash", input: { command } }),
@@ -239,5 +242,41 @@ describe("a link that allows part of a chain", () => {
     expect(await run(command)).toEqual({ action: "allow" });
 
     expect(dialog).toHaveBeenCalledOnce();
+  });
+
+  describe("when a unit's pattern would cover a config deny", () => {
+    const policy: Permission = {
+      "*": "allow",
+      bash: { "*": "ask", "systemctl restart trader": "deny" },
+    };
+    const restartChain = "F=x && systemctl restart nginx && npm test";
+
+    it("offers the exact command and names the deny, as the gate did", async () => {
+      const { run, dialog } = gateWithAssignmentLink(policy);
+
+      await run(restartChain);
+
+      // Partial match: only the session option is the claim here.
+      expect(dialog).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.any(String),
+        expect.anything(),
+        expect.objectContaining({
+          sessionLabel:
+            'Yes, allow bash "systemctl restart nginx", "npm test*" for this session (config denies "systemctl restart trader")',
+        }),
+      );
+    });
+
+    it("records the exact command, not the pattern that covers the deny", async () => {
+      const { run, sessionPatterns } = gateWithAssignmentLink(policy);
+
+      await run(restartChain);
+
+      expect(sessionPatterns()).toEqual([
+        "bash:systemctl restart nginx",
+        "bash:npm test*",
+      ]);
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -31,6 +31,7 @@ import {
 import type { PermissionQuery } from "#src/service";
 import type { PermissionDecisionEvent } from "#src/service/permission-events";
 import { SessionRules } from "#src/session/session-rules";
+import type { PermissionCheckResult } from "#src/types";
 import {
   makeAuthorizerSelectionDeps,
   registerLink,
@@ -59,12 +60,13 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+/** The response written for the request file `requests/<fileStem>.json`. */
 function readResponse(
   dir: ForwardingTempDir,
-  requestId: string,
+  fileStem: string,
 ): ForwardedPermissionResponse {
   const raw = readFileSync(
-    join(dir.location.responsesDir, `${requestId}.json`),
+    join(dir.location.responsesDir, `${fileStem}.json`),
     "utf-8",
   );
   return JSON.parse(raw) as ForwardedPermissionResponse;
@@ -122,37 +124,124 @@ async function escalateForwardedAsk(
   return escalator.lastDetails();
 }
 
-describe("processInbox — recorded-authority resolution", () => {
-  test("records the child's floor on the prompted entry of an ask it escalates", async () => {
-    temp = createForwardingTempDir("parent-session");
-    temp.writeRequest({
-      id: "req-floored",
-      source: "tool_call",
-      surface: "bash",
-      value: "sudo rm x",
-      accessIntent: makeForwardedAccessIntent({
-        matchValues: ["sudo rm x"],
-        floor: "<indirection-bash-wrapper>",
-      }),
-    });
-    const logger = { review: vi.fn(), debug: vi.fn() };
+/**
+ * Drive one forwarded request to escalation under a policy answering `served`,
+ * and return the details of its `forwarded_permission.prompted` entry.
+ *
+ * The entry also carries the request's log context (paths, session ids), so
+ * the tests below match the fields they pin and assert `floor`'s absence
+ * separately.
+ */
+async function promptedEntryFor(
+  request: Partial<ForwardedPermissionRequest>,
+  served: PermissionCheckResult,
+): Promise<unknown> {
+  temp = createForwardingTempDir("parent-session");
+  temp.writeRequest(request);
+  const logger = { review: vi.fn(), debug: vi.fn() };
+  const server = new ForwardedRequestServer(
+    makeServerDeps({
+      forwardingDir: temp.forwardingDir,
+      logger,
+      policy: { resolve: vi.fn(() => served) },
+    }),
+  );
 
-    const server = new ForwardedRequestServer(
-      makeServerDeps({ forwardingDir: temp.forwardingDir, logger }),
-    );
-    await server.processInbox(
-      makeForwarderContext({ hasUI: true, sessionId: "parent-session" }),
-    );
+  await server.processInbox(
+    makeForwarderContext({ hasUI: true, sessionId: "parent-session" }),
+  );
 
-    expect(logger.review).toHaveBeenCalledWith(
-      "forwarded_permission.prompted",
-      expect.objectContaining({
-        requestId: "req-floored",
-        floor: "<indirection-bash-wrapper>",
-      }),
-    );
+  return logger.review.mock.calls.find(
+    ([event]) => event === "forwarded_permission.prompted",
+  )?.[1];
+}
+
+describe("processInbox — the floor on the prompted entry", () => {
+  const WRAPPER = "<indirection-bash-wrapper>";
+  const flooredCheck = makeCheckResult({
+    state: "ask",
+    source: "bash",
+    matchedPattern: WRAPPER,
+    floor: WRAPPER,
+  });
+  const ownRuleCheck = makeCheckResult({
+    state: "ask",
+    source: "bash",
+    matchedPattern: "*",
   });
 
+  test("names the floor that clamped this node's allow", async () => {
+    const entry = await promptedEntryFor(
+      {
+        id: "req-floored",
+        source: "tool_call",
+        surface: "bash",
+        value: "sudo rm x",
+        accessIntent: makeForwardedAccessIntent({
+          matchValues: ["sudo rm x"],
+          floor: WRAPPER,
+        }),
+      },
+      flooredCheck,
+    );
+
+    expect(entry).toMatchObject({ requestId: "req-floored", floor: WRAPPER });
+  });
+
+  test("names the floor a unit carried when the child raised none", async () => {
+    const entry = await promptedEntryFor(
+      {
+        id: "req-unit-floor",
+        source: "tool_call",
+        surface: "bash",
+        value: "sudo rm x",
+        accessIntent: makeForwardedAccessIntent({
+          matchValues: ["sudo rm x"],
+          askingUnits: [
+            { command: "sudo rm x", matchedPattern: "*", floor: WRAPPER },
+          ],
+        }),
+      },
+      flooredCheck,
+    );
+
+    expect(entry).toMatchObject({
+      requestId: "req-unit-floor",
+      floor: WRAPPER,
+    });
+  });
+
+  test("names no floor when this node asked by its own rule", async () => {
+    const entry = await promptedEntryFor(
+      {
+        id: "req-own-rule",
+        source: "tool_call",
+        surface: "bash",
+        value: "sudo rm x",
+        accessIntent: makeForwardedAccessIntent({
+          matchValues: ["sudo rm x"],
+          floor: WRAPPER,
+        }),
+      },
+      ownRuleCheck,
+    );
+
+    expect(entry).toMatchObject({ requestId: "req-own-rule" });
+    expect(entry).not.toHaveProperty("floor");
+  });
+
+  test("names no floor when the request carries no access intent", async () => {
+    const entry = await promptedEntryFor(
+      { id: "req-legacy-floor", source: "tool_call", surface: "bash" },
+      flooredCheck,
+    );
+
+    expect(entry).toMatchObject({ requestId: "req-legacy-floor" });
+    expect(entry).not.toHaveProperty("floor");
+  });
+});
+
+describe("processInbox — recorded-authority resolution", () => {
   test("auto-approves and writes an approved response when the serving policy allows", async () => {
     temp = createForwardingTempDir("parent-session");
     const accessIntent = makeForwardedAccessIntent({
@@ -170,7 +259,7 @@ describe("processInbox — recorded-authority resolution", () => {
       makeCheckResult({
         state: "allow",
         matchedPattern: "git *",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
       }),
     );
     const escalate = vi.fn();
@@ -200,7 +289,7 @@ describe("processInbox — recorded-authority resolution", () => {
         kind: "rule",
         surface: "bash",
         pattern: "git *",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
       },
     });
     expect(logger.review).toHaveBeenCalledWith(
@@ -229,7 +318,7 @@ describe("processInbox — recorded-authority resolution", () => {
       makeCheckResult({
         state: "deny",
         matchedPattern: "rm *",
-        origin: "project",
+        origin: { layer: "config", scope: "project", file: "/project.json" },
       }),
     );
     const escalate = vi.fn();
@@ -258,7 +347,7 @@ describe("processInbox — recorded-authority resolution", () => {
         kind: "rule",
         surface: "bash",
         pattern: "rm *",
-        origin: "project",
+        origin: { layer: "config", scope: "project", file: "/project.json" },
       },
     });
     // A rule with no reason carries none; `toMatchObject` cannot assert a
@@ -293,7 +382,11 @@ describe("processInbox — recorded-authority resolution", () => {
             makeCheckResult({
               state: "deny",
               matchedPattern: "git push --force*",
-              origin: "project",
+              origin: {
+                layer: "config",
+                scope: "project",
+                file: "/project.json",
+              },
               reason: "force pushes are blocked",
             }),
           ),
@@ -671,6 +764,12 @@ describe("processInbox — child-fixed access facts on the escalated ask", () =>
             command: "sudo ~/y",
             spellings: ["sudo /h/y"],
             floor: "<indirection-bash-wrapper>",
+            executedCommands: [
+              {
+                command: "bash -c 'rm x'",
+                executedCommands: [{ command: "rm x" }],
+              },
+            ],
           },
         ],
       }),
@@ -686,6 +785,12 @@ describe("processInbox — child-fixed access facts on the escalated ask", () =>
           command: "sudo ~/y",
           spellings: ["sudo /h/y"],
           floor: "<indirection-bash-wrapper>",
+          executedCommands: [
+            {
+              command: "bash -c 'rm x'",
+              executedCommands: [{ command: "rm x" }],
+            },
+          ],
         },
       ],
     });
@@ -1037,6 +1142,77 @@ describe("processInbox — the serving node's chain adjudicates a forwarded ask"
       recorder.getRuleset().map(({ surface, pattern }) => [surface, pattern]),
     ).toEqual([["bash", "git commit *"]]);
   });
+
+  test("a forwarded chain narrowed by a link keeps the child's exact grant for a unit whose pattern covers a deny", async () => {
+    temp = createForwardingTempDir("parent-session");
+    temp.writeRequest({
+      id: "req-partial-deny",
+      source: "tool_call",
+      surface: "bash",
+      value: 'F="a b"',
+      accessIntent: makeForwardedAccessIntent({
+        matchValues: ['F="a b"'],
+        askingUnits: [
+          { command: 'F="a b"', matchedPattern: "*" },
+          {
+            command: "systemctl restart nginx",
+            matchedPattern: "*",
+            coveredDenies: ["systemctl restart trader"],
+          },
+        ],
+      }),
+      sessionApproval: {
+        grants: [
+          { surface: "bash", pattern: 'F="a *' },
+          { surface: "bash", pattern: "systemctl restart nginx" },
+        ],
+      },
+    });
+
+    const registry = new AuthorizerRegistry();
+    registerLink(registry, "assignments", {
+      kind: "allow_units",
+      units: ['F="a b"'],
+    });
+    const logger = makeAuthorizerLog();
+    const selection = new AuthorizerSelection(
+      makeAuthorizerSelectionDeps({
+        prompter: new PermissionPrompter({ logger }),
+        authorizerRegistry: registry,
+        getAuthorizerChain: () => ["assignments"],
+        requestPermissionDecision: vi.fn().mockResolvedValue({
+          approved: true,
+          state: "approved_for_serving_session",
+          decidedBy: DECIDED_BY_HUMAN,
+        }),
+        logger,
+      }),
+    );
+    selection.activate({
+      ...makeServingCtx(),
+      cwd: "/serving",
+      sessionManager: { getSessionName: () => undefined },
+    } as unknown as ExtensionContext);
+    const recorder = new SessionRules();
+
+    const server = new ForwardedRequestServer(
+      makeServerDeps({
+        forwardingDir: temp.forwardingDir,
+        logger,
+        policy: { resolve: vi.fn(() => makeCheckResult({ state: "ask" })) },
+        escalator: selection,
+        recorder,
+      }),
+    );
+
+    await server.processInbox(
+      makeForwarderContext({ hasUI: true, sessionId: "parent-session" }),
+    );
+
+    expect(
+      recorder.getRuleset().map(({ surface, pattern }) => [surface, pattern]),
+    ).toEqual([["bash", "systemctl restart nginx"]]);
+  });
 });
 
 describe("processInbox — grant-scope selection", () => {
@@ -1076,6 +1252,7 @@ describe("processInbox — grant-scope selection", () => {
       expect.objectContaining({
         grants: [{ surface: "bash", pattern: "git *" }],
       }),
+      "serving",
     );
     // Translated: the child receives a plain approve and records nothing.
     // The translation rewrites the scope, never the decider.
@@ -1528,6 +1705,82 @@ describe("processInbox — inbox mechanics", () => {
 
     expect(resolve).not.toHaveBeenCalled();
   });
+
+  test("drops, unanswered, a request whose id would name a file outside responses/", async () => {
+    temp = createForwardingTempDir("parent-session");
+    // Written by hand: the fixture's writeRequest names the file after the id,
+    // which would itself land outside requests/.
+    const plantedPath = join(temp.location.requestsDir, "planted.json");
+    writeFileSync(
+      plantedPath,
+      JSON.stringify({
+        id: "../escape-test",
+        createdAt: Date.now(),
+        requesterSessionId: "child-session",
+        targetSessionId: "parent-session",
+        requesterAgentName: "Explore",
+      }),
+      "utf-8",
+    );
+
+    const escalate = vi.fn(() =>
+      Promise.resolve<PermissionPromptDecision>({
+        approved: true,
+        state: "approved",
+        decidedBy: DECIDED_BY_HUMAN,
+      }),
+    );
+    const server = new ForwardedRequestServer(
+      makeServerDeps({
+        forwardingDir: temp.forwardingDir,
+        escalator: { escalate },
+      }),
+    );
+
+    await server.processInbox(
+      makeForwarderContext({ hasUI: true, sessionId: "parent-session" }),
+    );
+
+    expect(escalate).not.toHaveBeenCalled();
+    expect(existsSync(plantedPath)).toBe(false);
+    expect(
+      existsSync(join(temp.location.sessionRootDir, "escape-test.json")),
+    ).toBe(false);
+    expect(
+      existsSync(temp.location.responsesDir)
+        ? readdirSync(temp.location.responsesDir)
+        : [],
+    ).toEqual([]);
+  });
+
+  test("answers a request in the file it arrived in, not the one its id names", async () => {
+    temp = createForwardingTempDir("parent-session");
+    writeFileSync(
+      join(temp.location.requestsDir, "req-b.json"),
+      JSON.stringify({
+        id: "req-a",
+        createdAt: Date.now(),
+        requesterSessionId: "child-session",
+        targetSessionId: "parent-session",
+        requesterAgentName: "Explore",
+      }),
+      "utf-8",
+    );
+
+    const server = new ForwardedRequestServer(
+      makeServerDeps({ forwardingDir: temp.forwardingDir }),
+    );
+
+    await server.processInbox(
+      makeForwarderContext({ hasUI: true, sessionId: "parent-session" }),
+    );
+
+    expect(readdirSync(temp.location.responsesDir)).toEqual(["req-b.json"]);
+    expect(readResponse(temp, "req-b")).toMatchObject({
+      approved: true,
+      state: "approved",
+    });
+  });
 });
 
 describe("processInbox — terminal decision broadcast", () => {
@@ -1599,11 +1852,34 @@ describe("processInbox — terminal decision broadcast", () => {
         resolution: "user_approved",
         origin: null,
         matchedPattern: null,
+        setter: null,
+        ruleFloor: null,
         forwarding: {
           requesterAgentName: "Explore",
           requesterSessionId: "child-session",
         },
       },
+    ]);
+  });
+
+  test("broadcasts the setter of the auto-approve that answered a forwarded ask", async () => {
+    dir.writeRequest({ id: "req-auto", surface: "bash", value: "npm test" });
+    const server = makeServer({
+      escalator: escalatorAnswering({
+        approved: true,
+        state: "approved",
+        decidedBy: {
+          kind: "auto_approve",
+          setter: "command",
+          scope: "forwarded",
+        },
+      }),
+    });
+
+    await server.processInbox(servingContext());
+
+    expect(broadcastDecisions()).toMatchObject([
+      { requestId: "req-auto", resolution: "auto_approved", setter: "command" },
     ]);
   });
 

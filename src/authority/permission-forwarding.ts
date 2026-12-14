@@ -6,7 +6,7 @@ import type {
   SessionGrantWidth,
 } from "#src/session/approval-grant";
 import type { AskingBashUnit } from "#src/types";
-import type { DecisionSource } from "./decision-source";
+import type { Decider } from "./decider";
 import type { PermissionDecisionState } from "./permission-dialog";
 import type { SubagentSessionRegistry } from "./subagent-registry";
 
@@ -133,9 +133,10 @@ export interface ForwardedAccessFacts {
    */
   floor?: string;
   /**
-   * Every unit of a bash chain the child left asking, each with its own floor
-   * and the spellings the child matched it in. `matchValues` names only the
-   * chain's winner, and the serving node's answer
+   * Every unit of a bash chain the child left asking, each with the floor its
+   * `allow` takes, the spellings the child matched it in, the config denies its
+   * session pattern avoided, and, for a wrapper, the commands it runs.
+   * `matchValues` names only the chain's winner, and the serving node's answer
    * approves the whole tool call, so it judges each of these instead. Absent
    * for a non-bash ask and for a bash ask raised without a chain (the empty
    * parse), where `matchValues` is the whole command.
@@ -226,7 +227,7 @@ export type ForwardedPermissionResponse = {
    * requester records the hop with a `null` inner decision rather than
    * rejecting the answer.
    */
-  decidedBy?: DecisionSource;
+  decidedBy?: Decider;
   /**
    * How wide a session grant the responder's human chose (#813).
    *
@@ -279,9 +280,16 @@ export function normalizePermissionForwardingSessionId(
  * `sessions/<id>/` and the serving-heartbeat records beside it — and a second
  * encoding would be a silent way for the two to disagree about which file
  * belongs to which session.
+ *
+ * `encodeURIComponent` encodes every separator but leaves dots alone, so an id
+ * made of dots alone (`.`, `..`) would name a relative segment and resolve
+ * outside `sessions/`. Such an id has each dot escaped; no Pi session id is
+ * all dots, so every real id encodes as before. Injective, since
+ * `encodeURIComponent` never emits `%2E` and encodes a literal `%` as `%25`.
  */
 export function encodeSessionIdForPath(sessionId: string): string {
-  return encodeURIComponent(sessionId);
+  const encoded = encodeURIComponent(sessionId);
+  return /^\.+$/.test(encoded) ? encoded.replaceAll(".", "%2E") : encoded;
 }
 
 export function createPermissionForwardingLocation(

@@ -19,7 +19,7 @@ Permission enforcement extension for the [Pi](https://pi.mariozechner.at/) codin
 - **Gates MCP and skill access** at server, tool, and skill-name granularity — Pi's built-in MCP tools and the `mcp` proxy alike
 - **Protects sensitive file patterns** — cross-cutting `path` rules deny `.env`, `~/.ssh/*`, etc. across all tools and bash at once, matching both the path as referenced and its resolved form (symlinks followed, and on macOS the on-disk spelling) so a deny cannot be evaded through a symlink alias or a case variant
 - **Guards external paths** — prompts before file tools or bash commands reach outside `cwd`
-- **Fails closed** — an internal gate error blocks the tool (with a `gate_error` review-log entry and a matching `permissions:decision` broadcast), and a bash command the parser could not resolve, in whole or in part — or an indirection wrapper that hides the gated command (`bash -c`/`eval`, `sudo`, `env`, `xargs`, `find -exec`, …) — prompts (`ask`) rather than passing silently, unless the wrapped command is a pure reader whose direction is provable whatever it is fed (`xargs grep -l foo`); where a partial parse failure's own region re-parses cleanly on its own, the commands and paths it holds are recovered and gated rather than merely prompted for
+- **Fails closed** — an internal gate error blocks the tool (with a `gate_error` review-log entry and a matching `permissions:decision` broadcast), and a bash command the parser could not resolve, in whole or in part — or an indirection wrapper that hides the gated command (`bash -c`/`eval`, `sudo`, `env`, `xargs`, `find -exec`, …) — prompts (`ask`) rather than passing silently, unless the wrapped command is a pure reader whose direction is provable whatever it is fed (`xargs grep -l foo`), and a `deny` on the wrapped command denies the wrapper too (`sudo rm x` under `rm *: deny`); where a partial parse failure's own region re-parses cleanly on its own, the commands and paths it holds are recovered and gated rather than merely prompted for
 - **Forwards prompts from subagents** — `ask` policies work even in non-UI execution contexts, and a forwarded prompt queues behind whatever dialog is already open instead of replacing it
 - **Broadcasts UI prompt events** — `permissions:ui_prompt` fires only when the permission system is about to invoke the active user-facing permission UI (for a queued ask, when its turn comes rather than when it was raised), and every prompt it announces — including one forwarded up from a subagent — is answered by a `permissions:decision` on the same bus
 - **Native [`@gotgenes/pi-subagents`](https://github.com/gotgenes/pi-subagents) integration** — in-process child sessions register with the permission system automatically, enabling per-agent policy enforcement and `ask`-state forwarding to the parent UI without configuration
@@ -68,6 +68,7 @@ When the dialog prompts, you can approve once or approve a pattern for the rest 
 In an interactive TUI session the prompt is an inline keybind dialog — `y` approve, `s` approve for this session, `n` deny, `r` deny with a reason — where each hotkey arms and a second press confirms (configurable via `doublePressToConfirm`).
 The hotkeys themselves are remappable through `permissionDialogKeys`, which matters if you type with an input method editor: composition mode swallows letter keys before they reach the terminal, and digits do not.
 Set `promptNotifications` (for example `["bell"]`) and the dialog also rings the terminal as it opens, so a session waiting on you in another tab or pane gets flagged.
+On Pi 1.5.0 or later the dialog also reports the session as blocked on a permission decision (OSC 7501 program status), so a terminal or multiplexer that shows program status flags it with nothing to configure.
 For an unattended run, set `promptTimeoutMs` and a prompt nobody answers within that window is denied, with the agent told nobody answered; by default a prompt waits indefinitely, and pressing any key stops the clock ([details](docs/configuration.md#unanswered-prompts)).
 A file-access ask that proves a single direction offers `b` as well, granting the session both directions instead of only the one the gate proved.
 The prompt shows one fact per line — who is asking, the tool, the matched rule, the value being decided — within a row budget, so a large tool input cannot take over the transcript; `Ctrl+O` (`app.tools.expand`) expands it to the complete request.
@@ -125,15 +126,19 @@ A token nothing proves still consults both directions, so an unrecognized comman
 
 ## Configuration
 
-Config lives in one JSON file per scope:
+Config lives in one JSON file per scope, each with an optional machine-local file beside it:
 
-| Scope   | Path                                                      |
-| ------- | --------------------------------------------------------- |
-| Global  | `~/.pi/agent/extensions/pi-permission-system/config.json` |
-| Project | `<cwd>/.pi/extensions/pi-permission-system/config.json`   |
+| Scope         | Path                                                            |
+| ------------- | --------------------------------------------------------------- |
+| Global        | `~/.pi/agent/extensions/pi-permission-system/config.json`       |
+| Global local  | `~/.pi/agent/extensions/pi-permission-system/config.local.json` |
+| Project       | `<cwd>/.pi/extensions/pi-permission-system/config.json`         |
+| Project local | `<cwd>/.pi/extensions/pi-permission-system/config.local.json`   |
 
-Project overrides global; per-agent YAML frontmatter overrides both.
-Project config (policy and runtime knobs) is loaded only once the project is trusted — in an untrusted directory only global config applies, so an untrusted repository cannot loosen your global policy (see [Upgrading](#2200--project-config-requires-project-trust)).
+Each file overrides the ones above it, and per-agent YAML frontmatter overrides all four.
+A `config.local.json` holds personal policy and settings that should not be shared: the `/permission-system` settings modal saves there, never to a `config.json`, and you can write it by hand.
+Add the project one to your `.gitignore`.
+Project config (both project files, policy and runtime knobs) is loaded only once the project is trusted — in an untrusted directory only global config applies, so an untrusted repository cannot loosen your global policy (see [Upgrading](#2200--project-config-requires-project-trust)).
 
 Within a surface map like `bash` or `mcp`, **last matching rule wins** — put broad catch-alls first and specific overrides after.
 
@@ -159,6 +164,60 @@ Each one that registers an authorizer link decides nothing until you name it in 
 Third-party packages are maintained by their authors; review one before granting it a place in your chain.
 
 ## Upgrading
+
+### The major after 46.x — a decision's origin is a structured rule origin
+
+The `origin` a decision reports is no longer a scope name but an object naming the rule's layer and, for a rule a config file wrote, its scope and that file: `{ "layer": "config", "scope": "project-local", "file": "…/config.local.json" }`.
+It changes in the `permissions:decision` event, in `PermissionsService.checkPermission`'s result, in the review log, and in a rule decider's `decidedBy`.
+
+Four things a consumer matching the old string sees:
+
+- A config rule's scope is now `origin.scope`, and the file it came from is `origin.file`.
+- The `builtin` origin is gone: the universal default reports `{ "layer": "default" }`, plus the scope and file that set `"*"` when one did.
+- The `fail-closed` origin is gone: a rule the fail-closed floor rewrote keeps its own origin, and the floor is reported beside it as `ruleFloor: "fail-closed"`.
+- A session rule reports `{ "layer": "session", "grantedBy": "prompt" | "forwarded" | "serving" }`.
+
+The decision event also gains `setter`, which names what turned on the auto-approve that decided.
+A subagent and its parent on either side of this version read each other's rule decider as none; the answer is still honored.
+See [the decision event's rule origin](docs/cross-extension-api.md#rule-origin).
+
+### The major after 45.x — the legacy config files are no longer read
+
+`~/.pi/agent/pi-permissions.jsonc` and `<cwd>/.pi/agent/pi-permissions.jsonc` are no longer read, and a `config.json` in the extension's install directory is no longer looked for.
+Each `pi-permissions.jsonc` file still present raises a notice at session start naming the `config.json` its settings belong in; a project's file is noticed only once the project is trusted.
+
+Whatever such a file set stops applying: runtime knobs and `commandEffects` declarations included.
+No permission rule was ever read from these files, but two settings can loosen a gate when lost: a `shellTools` entry stops routing its tool through your `bash` rules, and an `authorizerChain` link stops running.
+Copy each setting into the new file; see [Legacy file locations](docs/migration/legacy-to-flat.md#legacy-file-locations).
+
+### The major after 44.x — auto-approve replaces yolo
+
+The `yoloMode` config key is no longer read, and a config that still sets it is warned.
+Auto-approve replaces it, set for one session and never in a file: launch with `pi --auto-approve`, or run `/permission-system:auto-approve on`, or use the "Auto-approve (this session)" row of the `/permission-system` modal.
+Write the flag after your prompt or before another option (`pi --auto-approve -p "…"`): Pi reads the word right after a flag as its value.
+
+Four things change:
+
+- Your `authorizerChain` links now see asks under auto-approve, and their `deny` stands; yolo used to approve before any link ran.
+- A subagent's asks are auto-approved by the session serving it, which can scope auto-approve to its own asks, forwarded asks, or one agent; a subagent no longer reads the setting from the shared config file.
+- The `"yolo"` origin value is gone from the `permissions:decision` event: an auto-approved decision reports the origin of the rule that asked, with `resolution: "auto_approved"`, and the review log names what turned auto-approve on in `decidedBy`.
+- `PermissionsService.checkPermission` answers `ask` where yolo made it answer `allow`.
+
+See [Auto-approve](docs/configuration.md#auto-approve).
+
+### The major after 43.x — a later scope's patterns follow an earlier scope's
+
+Each config scope's rules are now placed after the earlier scopes' rules, so a later scope's catch-all overrides an earlier scope's specific patterns.
+An agent whose frontmatter sets `bash: { "*": "deny" }` now denies `git status` under a global `bash: { "git *": "allow" }`, and the bash tool is withheld from it; before, the global allow won.
+
+Three outcomes can change:
+
+- A scope that restates a catch-all after its own exceptions now gets the catch-all: write `{ "*": "deny", "pi-*": "allow" }`, not `{ "pi-*": "allow", "*": "deny" }`.
+- An earlier scope's string catch-all now survives a later scope's pattern map: global `bash: "allow"` with project `bash: { "rm *": "deny" }` now allows `ls`, where it used to fall to the universal `"*"`.
+- A later scope's `mcp` rules now override an earlier scope's top-level `mcp__<server>__<tool>` key.
+
+The universal `permission["*"]` is unchanged: it is the fallback for checks no rule matches, so it does not override another scope's surface rules.
+See [Merge Precedence](docs/configuration.md#merge-precedence).
 
 ### The major after 36.x — requires Pi 1.0.0
 
@@ -229,6 +288,7 @@ Approve-and-steer, edit diffs, and risk explanations → a downstream package ov
 | Document                                                                                                                       | Contents                                                                                                                                       |
 | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | [docs/glossary.md](docs/glossary.md)                                                                                           | The package's terms (surface, gate, chain, link, envelope, node, …) and what each means here                                                   |
+| [docs/domain-model.md](docs/domain-model.md)                                                                                   | How the terms compose, from a rule to a decision, with a worked example and a comparison to other authorization systems                        |
 | [docs/configuration.md](docs/configuration.md)                                                                                 | Full policy reference, runtime knobs, per-agent overrides, recipes                                                                             |
 | [docs/session-approvals.md](docs/session-approvals.md)                                                                         | Session-scoped rules, pattern suggestions, bash arity table                                                                                    |
 | [docs/cross-extension-api.md](docs/cross-extension-api.md)                                                                     | Cross-extension service accessor, event bus integration, prompt and decision broadcasts                                                        |
@@ -236,7 +296,7 @@ Approve-and-steer, edit diffs, and risk explanations → a downstream package ov
 | [docs/guides/permission-frontmatter-for-subagent-extensions.md](docs/guides/permission-frontmatter-for-subagent-extensions.md) | Convention guide for subagent extension authors                                                                                                |
 | [docs/opencode-compatibility.md](docs/opencode-compatibility.md)                                                               | OpenCode compatibility — shared concepts, divergences, porting guide                                                                           |
 | [docs/troubleshooting.md](docs/troubleshooting.md)                                                                             | Common issues, diagnostic logging, threat model                                                                                                |
-| [docs/migration/legacy-to-flat.md](docs/migration/legacy-to-flat.md)                                                           | Migration from pre-v2 config layout                                                                                                            |
+| [docs/migration/legacy-to-flat.md](docs/migration/legacy-to-flat.md)                                                           | Migration from pre-v2 config layout, and the legacy file locations no longer read                                                              |
 | [docs/migration/strict-config-validation.md](docs/migration/strict-config-validation.md)                                       | Strict config validation (breaking) — rejected configs, and the cross-scope fail-closed clamp                                                  |
 | [docs/migration/0644-project-trust-gating.md](docs/migration/0644-project-trust-gating.md)                                     | Project-trust gating (breaking) — project config loads only after project trust                                                                |
 | [docs/migration/0745-prompt-payload-contracts.md](docs/migration/0745-prompt-payload-contracts.md)                             | Prompt payload contracts (breaking) — the forwarded wire, the `ui_prompt` broadcast, and the deprecated preview caps                           |

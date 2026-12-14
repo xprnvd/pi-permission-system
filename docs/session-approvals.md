@@ -13,6 +13,9 @@ A file-access ask adds a fifth option — see [Grant direction](#grant-direction
 
 Session approvals are ephemeral — they are never persisted to disk and are cleared on `session_shutdown`.
 
+A session approval never overrides a config `deny`.
+When the config denies a value, that `deny` is final, whatever session rule also matches it ([ADR 0016](decisions/0016-policy-channels.md) §7).
+
 ## Grant Direction
 
 The `path` and `external_directory` surfaces carry a read/write axis, and the two directions are independent permissions rather than tiers: a write grant does not imply a read.
@@ -86,6 +89,52 @@ A forwarded chain's whole-session scope names the same patterns.
 
 An [authorizer link](configuration.md#authorizer-chain--case-by-case-decision-links) can settle some commands of a chain itself (`allow_units`).
 The prompt then names only the commands still undecided, and its session option grants only their patterns.
+Each keeps the pattern the original prompt offered for it, including the exact command where [its pattern would cover a deny](#when-a-suggestion-would-cover-a-deny).
+The requesting session sends the denies with each command, so this holds when the link runs on a serving node that does not hold the requesting session's rules.
+The narrowed prompt only ever grants patterns the original offered.
+A command that arrives without the denies its original grant reflected, as from a requesting session on an older version, falls back to its arity pattern; when the original never offered that pattern, the narrowed prompt offers no session option, and approving once still works.
+When another command of the chain was offered that same pattern, the narrowed prompt can still grant it; the deny holds either way.
+
+### When a suggestion would cover a deny
+
+Before a bash session option is offered, its arity pattern is checked against the config `deny` rules on the `bash` surface.
+When the pattern would cover one, the option grants the exact command instead, and its label names the deny:
+
+```text
+// config: "bash": { "*": "ask", "systemctl restart trader": "deny" }
+(s) Yes, allow bash "systemctl restart nginx" for this session (config denies "systemctl restart trader")
+```
+
+In a chain, only the command whose pattern would cover a deny falls back to its exact text.
+The deny holds either way; the check only keeps the option from claiming a reach it does not have.
+
+A path ask (`path`, `external_directory`, and a path-bearing tool's own surface) is checked the same way, against the config `deny` rules on the surface its grant is recorded on.
+When the directory scope would cover one, the option grants the exact path instead, and its label names the deny:
+
+```text
+// config: "path_write": { "*": "ask", "src/secrets/*": "deny" }
+(s) Yes, allow writes to "/proj/src/a.ts" for this session (config denies "src/secrets/*")
+(b) Yes, allow reads and writes to "/proj/src/a.ts" for this session (config denies "src/secrets/*")
+```
+
+The scope is checked under its absolute spelling and, inside the working directory, its relative one, so a relative deny such as `src/secrets/*` is seen.
+A directory ask (`ls src`) that would cover a deny falls back to the directory itself, without its contents.
+In a command that names several outside paths, only the path whose scope would cover a deny falls back.
+
+The both-directions row names the denies its own grant reaches, which can include a deny on the other direction.
+It grants the same paths as the default row, only on both directions:
+
+```text
+// config: "path_read": { "*": "ask" }, "path_write": { "*": "ask", "src/secrets/*": "deny" }; a read under src/
+(s) Yes, allow reads to "/proj/src/*" for this session
+(b) Yes, allow reads and writes to "/proj/src/*" for this session (config denies "src/secrets/*")
+```
+
+The check takes each deny's pattern as a value, so a deny that starts with a wildcard (`* --force *`, `*.env`) is not seen, except under a grant on the working directory itself.
+For a forwarded ask, it reads the requesting session's denies, not the serving session's, and the serving session's dialog does not name them.
+A deny that a later rule shadows only under the path's other spelling (a relative `"src/*": "ask"` rule written after an absolute `"/proj/src/secrets/*": "deny"`) is still named, and the option still falls back to the exact path, though the deny never applies there.
+The exact command or path is still a pattern: a `*` or `?` in it matches as a wildcard.
+`mcp` and skill suggestions are not checked yet.
 
 ## Bash Arity Table
 
