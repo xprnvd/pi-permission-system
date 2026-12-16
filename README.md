@@ -64,8 +64,9 @@ All permissions use one of three states:
 | `deny`  | Blocks the action with an error message  |
 | `ask`   | Prompts the user for confirmation via UI |
 
-When the dialog prompts, you can approve once or approve a pattern for the rest of the session.
-In an interactive TUI session the prompt is an inline keybind dialog — `y` approve, `s` approve for this session, `n` deny, `r` deny with a reason — where each hotkey arms and a second press confirms (configurable via `doublePressToConfirm`).
+When the dialog prompts, you can approve once, approve a pattern for the rest of the session, or save it as a rule that outlives the session.
+In an interactive TUI session the prompt is an inline keybind dialog — `y` approve, `s` approve for this session, `n` deny, `r` deny with a reason, `e` edit the proposed pattern, `p` save it as a rule — where each decision hotkey arms and a second press confirms (configurable via `doublePressToConfirm`).
+A saved rule, allow or deny, goes to this project's or your global `config.local.json` after a summary of the exact rule and file, never to a `config.json`; only the human at the session's own prompt can save one ([details](docs/configuration.md#saving-a-rule-from-the-prompt)).
 The hotkeys themselves are remappable through `permissionDialogKeys`, which matters if you type with an input method editor: composition mode swallows letter keys before they reach the terminal, and digits do not.
 Set `promptNotifications` (for example `["bell"]`) and the dialog also rings the terminal as it opens, so a session waiting on you in another tab or pane gets flagged.
 On Pi 1.5.0 or later the dialog also reports the session as blocked on a permission decision (OSC 7501 program status), so a terminal or multiplexer that shows program status flags it with nothing to configure.
@@ -282,6 +283,7 @@ True isolation of a permitted action → an agent sandbox, which this package's 
 Model-assisted judging of an `ask` → a chain link over the authorizer seam; [@gotgenes/pi-permission-model-judge](https://www.npmjs.com/package/@gotgenes/pi-permission-model-judge) is the first-party one, and judges mistyped paths.
 A non-Pi host's own payload shapes and tool formats → that host's Pi-compatibility layer, where one fix reaches every Pi extension at once instead of one.
 Approve-and-steer, edit diffs, and risk explanations → a downstream package over the `permissions:decision` event and the presentation seams.
+A different trade-off altogether → [docs/alternatives.md](docs/alternatives.md), which lists other Pi permission, approval, and sandbox extensions.
 
 ## Documentation
 
@@ -295,6 +297,7 @@ Approve-and-steer, edit diffs, and risk explanations → a downstream package ov
 | [docs/subagent-integration.md](docs/subagent-integration.md)                                                                   | The subagent adapter convention, permission forwarding, coexistence with subagent extensions                                                   |
 | [docs/guides/permission-frontmatter-for-subagent-extensions.md](docs/guides/permission-frontmatter-for-subagent-extensions.md) | Convention guide for subagent extension authors                                                                                                |
 | [docs/opencode-compatibility.md](docs/opencode-compatibility.md)                                                               | OpenCode compatibility — shared concepts, divergences, porting guide                                                                           |
+| [docs/alternatives.md](docs/alternatives.md)                                                                                   | Other Pi permission, approval, and sandbox extensions, grouped by how they decide                                                              |
 | [docs/troubleshooting.md](docs/troubleshooting.md)                                                                             | Common issues, diagnostic logging, threat model                                                                                                |
 | [docs/migration/legacy-to-flat.md](docs/migration/legacy-to-flat.md)                                                           | Migration from pre-v2 config layout, and the legacy file locations no longer read                                                              |
 | [docs/migration/strict-config-validation.md](docs/migration/strict-config-validation.md)                                       | Strict config validation (breaking) — rejected configs, and the cross-scope fail-closed clamp                                                  |

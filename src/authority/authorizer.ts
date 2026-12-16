@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { RuleSaver } from "#src/config/rule-saver";
 import type { DebugReviewLogger } from "#src/logging/session-logger";
 import type { AuthorizerLog, PermissionQuery } from "#src/service";
 import type { PermissionEventBus } from "#src/service/permission-events";
@@ -12,6 +13,7 @@ import type { PermissionPromptDecision } from "./permission-dialog";
 import type { PermissionForwardingTarget } from "./permission-forwarding";
 import { resolvePermissionForwardingTarget } from "./permission-forwarding";
 import type {
+  confirmRuleSave,
   PromptPreferences,
   requestPermissionDecision,
 } from "./permission-prompt-component";
@@ -129,8 +131,12 @@ export interface AuthorizerSelectionDeps {
   getPromptPreferences: () => PromptPreferences;
   /** Injected for testability; production callers pass the real function. */
   requestPermissionDecision: typeof requestPermissionDecision;
+  /** Injected for testability; production callers pass the real function. */
+  confirmRuleSave: typeof confirmRuleSave;
   /** Forwarding directory `ParentAuthorizer` reads/writes request and response files under. */
   forwardingDir: string;
+  /** The agent directory, whose global `config.local.json` a prompt may save into. */
+  agentDir: string;
   /** In-process subagent session registry for forwarding target resolution. */
   registry?: SubagentSessionRegistry;
   /** Whether a forwarding target is draining its inbox, on whichever channel can say. */
@@ -165,9 +171,16 @@ export function selectAuthorizer(
           dialogs: deps.dialogs,
           getPromptPreferences: deps.getPromptPreferences,
           requestPermissionDecision: deps.requestPermissionDecision,
+          confirmRuleSave: deps.confirmRuleSave,
           describeSession: () => ({
             name: ctx.sessionManager.getSessionName(),
             cwd: ctx.cwd,
+          }),
+          rules: new RuleSaver({
+            agentDir: deps.agentDir,
+            cwd: ctx.cwd,
+            isProjectTrusted: () => ctx.isProjectTrusted(),
+            logger: deps.logger,
           }),
         }),
         adjudicatesLocally: true,

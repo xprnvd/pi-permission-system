@@ -110,6 +110,8 @@ describe("resolveDialogKeys", () => {
           approveSessionBoth: "3",
           deny: "4",
           denyWithReason: "5",
+          editPattern: "e",
+          saveRule: "p",
         },
         issues: [],
       });
@@ -204,6 +206,98 @@ describe("resolveDialogKeys", () => {
     it("keeps an override whose collision was resolved by a sibling move", () => {
       // `approve` takes deny's letter, but `deny` moves off it in the same map.
       expect(resolve({ approve: "n", deny: "4" }).issues).toEqual([]);
+    });
+  });
+
+  describe("the edit and save actions", () => {
+    it("bind e and p by default", () => {
+      expect(DEFAULT_DIALOG_KEYS.editPattern).toBe("e");
+      expect(DEFAULT_DIALOG_KEYS.saveRule).toBe("p");
+    });
+
+    it("yield their default to an override of a shipped decision, left unbound", () => {
+      const resolution = resolve({ deny: "e", approve: "p" });
+      expect(resolution.issues).toEqual([]);
+      expect(resolution.keys).toStrictEqual({
+        approve: "p",
+        approveSession: "s",
+        approveSessionBoth: "b",
+        deny: "e",
+        denyWithReason: "r",
+      });
+    });
+
+    it("take an override of their own", () => {
+      expect(resolve({ editPattern: "7", saveRule: "8" })).toEqual({
+        keys: { ...DEFAULT_DIALOG_KEYS, editPattern: "7", saveRule: "8" },
+        issues: [],
+      });
+    });
+
+    it("refuse an override of their own that claims a shipped decision's key", () => {
+      expect(resolve({ editPattern: "n" })).toEqual({
+        keys: DEFAULT_DIALOG_KEYS,
+        issues: [
+          'permissionDialogKeys.editPattern: "n" is already bound to another ' +
+            'decision; keeping the default "e".',
+        ],
+      });
+    });
+
+    it("keep their own override when a shipped decision also takes their default", () => {
+      expect(resolve({ deny: "e", editPattern: "7" })).toEqual({
+        keys: { ...DEFAULT_DIALOG_KEYS, deny: "e", editPattern: "7" },
+        issues: [],
+      });
+    });
+
+    describe("yield to each other", () => {
+      it("leave the save row unbound when the edit row takes its default", () => {
+        expect(resolve({ editPattern: "p" })).toStrictEqual({
+          keys: {
+            approve: "y",
+            approveSession: "s",
+            approveSessionBoth: "b",
+            deny: "n",
+            denyWithReason: "r",
+            editPattern: "p",
+          },
+          issues: [],
+        });
+      });
+
+      it("leave the edit row unbound when the save row takes its default", () => {
+        expect(resolve({ saveRule: "e" })).toStrictEqual({
+          keys: {
+            approve: "y",
+            approveSession: "s",
+            approveSessionBoth: "b",
+            deny: "n",
+            denyWithReason: "r",
+            saveRule: "e",
+          },
+          issues: [],
+        });
+      });
+
+      it("refuse both overrides when they claim one character", () => {
+        expect(resolve({ editPattern: "x", saveRule: "x" })).toEqual({
+          keys: DEFAULT_DIALOG_KEYS,
+          issues: [
+            'permissionDialogKeys.editPattern: "x" is already bound to another ' +
+              'decision; keeping the default "e".',
+            'permissionDialogKeys.saveRule: "x" is already bound to another ' +
+              'decision; keeping the default "p".',
+          ],
+        });
+      });
+
+      it("apply a swap, since neither keeps the other's key", () => {
+        expect(resolve({ editPattern: "p", saveRule: "e" })).toEqual({
+          keys: { ...DEFAULT_DIALOG_KEYS, editPattern: "p", saveRule: "e" },
+          issues: [],
+        });
+      });
     });
   });
 });
