@@ -13,13 +13,22 @@ import {
  * `permission` object is, with the same per-issue messages.
  *
  * The frontmatter is YAML, parsed as pi-subagents parses the same file, so a
- * frontmatter that is not valid YAML is a read failure. Its other keys (name,
- * description, model, …) are not read: only the block is handed to the
- * config schema, so the rest of the document stays free-form.
+ * frontmatter that is not valid YAML is a read failure, and so is one that
+ * opens with `---` and never closes: Pi would read it as no frontmatter, and
+ * its rules as none. Its other keys (name, description, model, …) are not
+ * read: only the block is handed to the config schema, so the rest of the
+ * document stays free-form.
  */
 export function parseAgentFrontmatter(
   markdown: string,
 ): UnifiedConfigLoadResult {
+  const block = delimitFrontmatter(markdown);
+  if (block.kind === "unclosed") {
+    return unreadableConfig(
+      "the frontmatter opened with '---' has no closing '---'",
+    );
+  }
+  if (block.kind === "none") return { config: {}, issues: [] };
   let frontmatter: unknown;
   try {
     ({ frontmatter } = parseFrontmatter(markdown));
@@ -31,7 +40,7 @@ export function parseAgentFrontmatter(
   if (!Object.hasOwn(record, "permission")) {
     return { config: {}, issues: [] };
   }
-  const markers = yamlMarkersInPermissionBlock(markdown, record.permission);
+  const markers = yamlMarkersInPermissionBlock(block.yaml, record.permission);
   if (markers.length > 0) {
     return {
       config: {},
@@ -55,21 +64,19 @@ export function parseAgentFrontmatter(
  * surface itself (`bash: { !x: allow }` reads as `bash: allow`). The values
  * cannot show it, so the block's syntax tree is read for them.
  *
- * `permission` is the value Pi's parse returned for the block. The tree's
- * `permission` node is read only when it holds that value, key order
- * included: a key spelled
- * another way (an alias `*k :`, a `!!binary` key) can resolve to
+ * `yaml` is the frontmatter's text, and `permission` is the value Pi's
+ * parse returned for the block. The tree's `permission` node is read only
+ * when it holds that value, key order included: a key spelled another way
+ * (an alias `*k :`, a `!!binary` key) can resolve to
  * `permission` and shadow the literal key, or stand in for a missing one, so
  * when the found node is not the block Pi returned, or there is none, every
  * marker in the frontmatter counts. The key that shadowed it is itself one.
  */
 function yamlMarkersInPermissionBlock(
-  markdown: string,
+  yaml: string,
   permission: unknown,
 ): string[] {
-  const text = frontmatterText(markdown);
-  if (text === null) return [];
-  const document = parseDocument(text);
+  const document = parseDocument(yaml);
   const block = document.get("permission", true);
   const isReturnedBlock =
     isNode(block) && isSamePolicy(block.toJS(document), permission);
@@ -105,14 +112,24 @@ function haveSameKeyOrder(left: unknown, right: unknown): boolean {
   );
 }
 
+/** An agent definition's frontmatter, delimited as Pi's `parseFrontmatter` delimits it. */
+type DelimitedFrontmatter =
+  /** The text does not open with `---`. */
+  | { kind: "none" }
+  /** It opens with `---`, and no later line opens with `---`. */
+  | { kind: "unclosed" }
+  /** `yaml` is the text between the two delimiters. */
+  | { kind: "closed"; yaml: string };
+
 /**
- * The frontmatter's YAML text, delimited as `parseFrontmatter` delimits it
- * (a leading BOM stripped, line endings normalized, `---` to the next line
- * opening with `---`), or `null` when there is none.
+ * The frontmatter, delimited as `parseFrontmatter` delimits it: a leading BOM
+ * stripped, line endings normalized, `---` to the next line opening with
+ * `---`.
  */
-function frontmatterText(markdown: string): string | null {
+function delimitFrontmatter(markdown: string): DelimitedFrontmatter {
   const normalized = markdown.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  if (!normalized.startsWith("---")) return null;
+  if (!normalized.startsWith("---")) return { kind: "none" };
   const end = normalized.indexOf("\n---", 3);
-  return end === -1 ? null : normalized.slice(4, end);
+  if (end === -1) return { kind: "unclosed" };
+  return { kind: "closed", yaml: normalized.slice(4, end) };
 }

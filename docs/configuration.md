@@ -84,7 +84,7 @@ Scalar fields (`debugLog`, `permissionReviewLog`, `doublePressToConfirm`, `proje
 
 **Invalid higher-precedence scope fails closed.**
 If a scope above the global config file (either local file, the project config, global agent frontmatter, or project agent frontmatter) is present but fails to load or validate, it no longer contributes an empty scope that silently inherits the lower scope's rules.
-For an agent definition file, that means a frontmatter that is not valid YAML or a malformed `permission:` block (see [Frontmatter Format](#frontmatter-format)).
+For an agent definition file, that means a frontmatter that is not valid YAML, one that opens with `---` and never closes, or a malformed `permission:` block (see [Frontmatter Format](#frontmatter-format)).
 Instead the effective policy is floored so nothing resolves more permissively than `ask`: every `allow` (including one inherited from a lower scope) is clamped to `ask`, while `deny` and `ask` are unchanged.
 So a global `bash: allow` cannot remain effective behind a project scope that was meant to deny bash but contains a typo — bash prompts until the invalid config is fixed.
 A validation warning plus a distinct fail-closed notice are emitted, and a fix + reload restores the intended policy.
@@ -529,6 +529,55 @@ A served ask appears in the serving session's log as `forwarded_permission.promp
 
 Auto-approve replaced `yoloMode`, which rewrote every `ask` to `allow` before the links ran, so no link ever saw an ask under it, and which the modal saved to the global file, where it reached every running session.
 A config that still sets `yoloMode` is warned that it is no longer read.
+
+### Unrestricted
+
+Unrestricted mode allows every tool call and `/skill:` invocation, denies included, while the extension keeps checking, logging, and attributing each one.
+Every check that resolves to `deny` or `ask` is allowed instead of blocked or prompted: a config `deny`, a `deny` on the command a wrapper runs (`sudo rm x` under `"rm *": "deny"`), the wrapper floor, and the unparseable-command floors alike.
+No prompt is shown and no [authorizer link](#authorizer-chain--case-by-case-decision-links) runs.
+It is set in memory, and never read from or written to a file.
+
+Use it only inside an isolation boundary, such as a container or a VM you can throw away.
+The zero-mechanism alternative is to launch Pi without this extension (`pi -ne -e <each other extension>`), which also turns off the review log.
+
+Two things turn it on:
+
+- the `--unrestricted` launch flag, which covers this session and every in-process subagent it spawns;
+- the `/permission-system:unrestricted` command.
+
+The flag has the same positional caveat as `--auto-approve`: write it after the prompt (`pi "fix the bug" --unrestricted`) or before another option (`pi --unrestricted -p "fix the bug"`).
+
+The command takes a scope:
+
+| Command                                                    | Effect                                                    |
+| ---------------------------------------------------------- | --------------------------------------------------------- |
+| `/permission-system:unrestricted on`                       | this session's tool calls and every in-process subagent's |
+| `/permission-system:unrestricted on own`                   | only this session's own tool calls                        |
+| `/permission-system:unrestricted on spawned`               | only the tool calls of in-process subagents               |
+| `/permission-system:unrestricted off [own\|spawned\|both]` | turn one scope off, or every scope (the flag's too)       |
+| `/permission-system:unrestricted status`                   | say which scopes are on and what set each                 |
+
+A bare `/permission-system:unrestricted` reports the status and changes nothing.
+
+What the command turns on lasts until the next session start, which starts with it off: any command that starts a session, such as `/new`, `/resume`, `/fork`, `/clone`, `/import`, or `/reload`.
+The launch flag is read again at every session start, and Pi keeps a flag's value across each of them, so under `pi --unrestricted` an `off` lasts only until the next session start, which turns both scopes back on.
+To stay restricted after turning it off, relaunch without the flag.
+
+Turning it on warns that config denies no longer hold.
+The status bar shows `unrestricted` while any scope is on, beside `auto-approve` when both are.
+An in-process subagent follows its parent's `spawned` scope live, so turning it off in the parent restricts a running subagent at its next tool call.
+A subagent in its own process stays restricted.
+While the mode covers a session, tools and skills hidden by a full deny are offered again at the next prompt; a tool call made before then is allowed whether or not the model knew of the tool.
+
+What it does not change:
+
+- A gate that fails still blocks (`gate_error`), and so does a call to a tool that is not registered.
+- A subagent's forwarded ask, when the subagent is not covered (an `own`-only parent, or a subagent in its own process), is answered by the serving session as before.
+- Service queries (`getPermissionsService(sessionId).checkPermission(…)`) report the configured policy: unrestricted is not policy.
+- No session approval is recorded, so turning the mode off asks again.
+
+The review log records each overridden check as `permission_request.unrestricted`, with `resolvedAction` (`deny` or `ask`, what the check resolved to), the asking rule's `origin`, and `decidedBy: { "kind": "unrestricted", "setter": "flag" | "command", "scope": "own" | "spawned" }`; the `permissions:decision` event reports `result: "allow"`, `resolution: "unrestricted"`, and the same `setter`.
+A check that already allows is recorded by the rule or session approval that allowed it, so `unrestricted` marks exactly what ran only because of the mode.
 
 ---
 
@@ -1594,6 +1643,8 @@ A key may appear only once in a map, so merge a surface's string shorthand into 
 
 The `permission:` block is validated exactly as a config file's `permission` object is, with the same messages; the frontmatter's other keys (`name`, `description`, `tools`, …) are not read.
 A frontmatter that is not valid YAML, or a malformed `permission:` block (an unknown action, a misspelled directional surface, a `permission:` key with nothing beneath it), makes that agent's scope invalid, which [fails closed](#merge-precedence).
+So does a file that opens with `---` and has no later line starting with `---`: Pi reads it as having no frontmatter, which would load its rules as none.
+The test for an opened block is Pi's own, so a body with no frontmatter that opens with a Markdown thematic break (`---`, `----`) and has no later `---` line fails closed too; remove that opening line, or add the closing `---`.
 The policy notice names the agent file and each problem, by its absolute path, for example `'/home/me/.pi/agent/agents/coder.md': Invalid config value at 'permission.bash': Invalid input`.
 
 ---

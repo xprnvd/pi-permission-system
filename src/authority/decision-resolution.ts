@@ -1,8 +1,8 @@
 import type { PermissionDecisionResolution } from "#src/service/permission-events";
 import {
-  type AutoApproveSetter,
   type Decider,
   effectiveDecider,
+  type RuntimeModeSetter,
 } from "./decider";
 
 /** What became of the request, as the gate that ran it observed. */
@@ -45,6 +45,8 @@ export function resolutionFor(
       return "infrastructure_auto_allowed";
     case "auto_approve":
       return "auto_approved";
+    case "unrestricted":
+      return "unrestricted";
     case "authorizer":
       return outcome.approved ? "authorizer_allowed" : "authorizer_denied";
     case "unavailable":
@@ -68,9 +70,11 @@ export function resolutionFor(
  * Read off the effective decider, like {@link resolutionFor}, so an
  * auto-approval a serving session answered names that session's setter.
  */
-export function setterOf(decidedBy: Decider): AutoApproveSetter | null {
+export function setterOf(decidedBy: Decider): RuntimeModeSetter | null {
   const decider = effectiveDecider(decidedBy);
-  return decider.kind === "auto_approve" ? decider.setter : null;
+  return decider.kind === "auto_approve" || decider.kind === "unrestricted"
+    ? decider.setter
+    : null;
 }
 
 function userResolution(

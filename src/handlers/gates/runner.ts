@@ -1,9 +1,16 @@
 import type { AskEscalator } from "#src/authority/authorizer-selection";
 import type { Decider } from "#src/authority/decider";
 import type { PermissionPromptDecision } from "#src/authority/permission-dialog";
+import type {
+  UnrestrictedGrant,
+  UnrestrictedGrants,
+} from "#src/authority/unrestricted-mode";
 import type { DecisionReporter } from "#src/logging/decision-reporter";
 import { createPermissionRequestId } from "#src/permission-request-id";
-import { applyPermissionGate } from "#src/policy/permission-gate";
+import {
+  applyPermissionGate,
+  type PermissionGateResult,
+} from "#src/policy/permission-gate";
 import type { ScopedPermissionResolver } from "#src/policy/permission-resolver";
 import {
   renderPolicyDenial,
@@ -12,6 +19,7 @@ import {
 import { renderReviewLogFacts } from "#src/presentation/review-log-renderer";
 import { SessionApproval } from "#src/session/session-approval";
 import type { SessionApprovalRecorder } from "#src/session/session-approval-recorder";
+import type { PermissionCheckResult } from "#src/types";
 import type {
   DecisionEventFacts,
   GateDescriptor,
@@ -21,13 +29,30 @@ import { isGateBypass, preResolvedCheckOf } from "./descriptor";
 import { buildDecisionEvent } from "./helpers";
 import type { GateOutcome } from "./types";
 
+/**
+ * A descriptor with its check resolved: what every resolution of one gate
+ * reads, built once per gate so the paths below share one value rather than
+ * five parameters.
+ */
+interface ResolvedGate {
+  readonly descriptor: GateDescriptor;
+  readonly check: PermissionCheckResult;
+  readonly agentName: string | null;
+  readonly requestId: string;
+  /**
+   * The fields every review-log write for this gate shares, whatever the
+   * resolution.
+   */
+  readonly logContext: Record<string, unknown>;
+}
+
 // ── GateRunner class ───────────────────────────────────────────────────────
 
 /**
  * Executes permission gate checks for a single gate result (null, bypass, or
  * descriptor).
  *
- * Constructed once per handler with its four role collaborators and reused
+ * Constructed once per handler with its five role collaborators and reused
  * for every gate in a tool-call pipeline. The `run` method absorbs the null /
  * bypass / descriptor dispatch that previously lived as an anonymous closure
  * in `PermissionGateHandler.handleToolCall`.
@@ -38,6 +63,7 @@ export class GateRunner {
     private readonly recorder: SessionApprovalRecorder,
     private readonly prompter: AskEscalator,
     private readonly reporter: DecisionReporter,
+    private readonly unrestricted: UnrestrictedGrants,
   ) {}
 
   /**
@@ -94,18 +120,22 @@ export class GateRunner {
         agentName: agentName ?? undefined,
       });
 
-    // The fields every review-log write for this gate shares, whatever the
-    // resolution — built once so a field added here reaches all of them. The
-    // payload's request facts are stamped here rather than by each gate, for
-    // the same reason `requestId` is: a gate cannot forget what it never
+    // The payload's request facts are stamped here rather than by each gate,
+    // for the same reason `requestId` is: a gate cannot forget what it never
     // supplies (ADR 0011 §6). So is the asking rule's origin, which an ask's
     // escalation hands the prompter for the entries it writes.
-    const logContext = {
-      ...descriptor.logContext,
-      ...renderReviewLogFacts(descriptor.payload),
+    const gate: ResolvedGate = {
+      descriptor,
+      check,
       agentName,
       requestId,
-      origin: check.origin,
+      logContext: {
+        ...descriptor.logContext,
+        ...renderReviewLogFacts(descriptor.payload),
+        agentName,
+        requestId,
+        origin: check.origin,
+      },
     };
 
     // Each resolution below states its own decider. The provenance is built
@@ -117,29 +147,114 @@ export class GateRunner {
     // records nothing else, so a session-sourced ask or deny means something
     // clamped a grant, and it takes the gate below instead of riding the grant.
     if (check.source === "session" && check.state === "allow") {
-      const decidedBy: Decider = {
-        kind: "session_approval",
-        surface: descriptor.surface,
-        pattern: check.matchedPattern ?? null,
-      };
-      this.reporter.writeReviewLog("permission_request.session_approved", {
-        ...logContext,
-        resolution: "session_approved",
-        sessionApprovalPattern: check.matchedPattern,
-        decidedBy,
-      });
-      this.emitDecision(
-        requestId,
-        buildDecisionEvent(descriptor.decision, check, agentName, decidedBy, {
-          approved: true,
-          forSession: false,
-        }),
-      );
-      return { action: "allow" };
+      return this.allowFromSessionGrant(gate);
     }
 
-    // 3. Apply the deny/ask/allow gate — always escalate on ask; the selected
+    // 3. Unrestricted mode: a check that resolved deny or ask is allowed when
+    // the mode covers this node, before any escalation. An allowed check is
+    // left to the rule or grant that allowed it, so the mode is recorded as
+    // the decider only where it changed the outcome.
+    const unrestricted =
+      check.state === "allow" ? null : this.unrestricted.grantFor();
+    if (unrestricted !== null) {
+      return this.allowUnrestricted(gate, unrestricted);
+    }
+
+    // 4. Apply the deny/ask/allow gate — always escalate on ask; the selected
     // Authorizer answers (the DenyingAuthorizer by denying with a marker).
+    const gateResult = await this.applyGate(gate);
+
+    // 5. Emit decision event
+    this.emitDecision(
+      requestId,
+      buildDecisionEvent(
+        descriptor.decision,
+        check,
+        agentName,
+        gateResult.decidedBy,
+        {
+          approved: gateResult.action === "allow",
+          forSession:
+            gateResult.action === "allow" &&
+            gateResult.sessionGrant !== undefined,
+        },
+      ),
+    );
+
+    // 6. Record session approval — tell the store; it owns the per-pattern loop
+    this.recordSessionGrant(descriptor, gateResult);
+
+    if (gateResult.action === "block") {
+      return { action: "block", reason: gateResult.reason };
+    }
+
+    return { action: "allow" };
+  }
+
+  private allowFromSessionGrant(gate: ResolvedGate): GateOutcome {
+    const { descriptor, check } = gate;
+    const decidedBy: Decider = {
+      kind: "session_approval",
+      surface: descriptor.surface,
+      pattern: check.matchedPattern ?? null,
+    };
+    this.reporter.writeReviewLog("permission_request.session_approved", {
+      ...gate.logContext,
+      resolution: "session_approved",
+      sessionApprovalPattern: check.matchedPattern,
+      decidedBy,
+    });
+    this.emitDecision(
+      gate.requestId,
+      buildDecisionEvent(
+        descriptor.decision,
+        check,
+        gate.agentName,
+        decidedBy,
+        {
+          approved: true,
+          forSession: false,
+        },
+      ),
+    );
+    return { action: "allow" };
+  }
+
+  /**
+   * Allow a check unrestricted mode covers. The entry keeps what the check
+   * resolved to (`resolvedAction`) and the rule's origin, so the record shows
+   * what the mode overrode; no session grant is recorded, so turning the mode
+   * off asks again.
+   */
+  private allowUnrestricted(
+    gate: ResolvedGate,
+    decidedBy: UnrestrictedGrant,
+  ): GateOutcome {
+    const { descriptor, check } = gate;
+    this.reporter.writeReviewLog("permission_request.unrestricted", {
+      ...gate.logContext,
+      resolution: "unrestricted",
+      resolvedAction: check.state,
+      decidedBy,
+    });
+    this.emitDecision(
+      gate.requestId,
+      buildDecisionEvent(
+        descriptor.decision,
+        check,
+        gate.agentName,
+        decidedBy,
+        {
+          approved: true,
+          forSession: false,
+        },
+      ),
+    );
+    return { action: "allow" };
+  }
+
+  private applyGate(gate: ResolvedGate): Promise<PermissionGateResult> {
+    const { descriptor, check } = gate;
 
     // The agent-facing renders of this ask. The rule reason is the operator's
     // deny-with-reason text, which lives on the resolved check rather than the
@@ -163,59 +278,55 @@ export class GateRunner {
       pattern: check.matchedPattern ?? null,
       origin: check.origin,
     };
-    const gateResult = await applyPermissionGate({
+    return applyPermissionGate({
       state: check.state,
       canGrantForSession: descriptor.sessionApproval?.isRecordable ?? false,
-      promptForApproval: async () => {
-        const decision = await this.prompter.escalate({
-          requestId,
-          payload,
-          ...descriptor.promptDetails,
-          origin: check.origin,
-          ...(check.ruleFloor === undefined
-            ? {}
-            : { ruleFloor: check.ruleFloor }),
-          ...(descriptor.sessionApproval
-            ? { sessionApproval: descriptor.sessionApproval.toForwardedData() }
-            : {}),
-        });
-        return decision;
-      },
+      promptForApproval: () => this.escalate(gate),
       writeLog: (event, details) =>
         this.reporter.writeReviewLog(event, details),
-      logContext,
+      logContext: gate.logContext,
       decidedByRule,
       messages,
     });
+  }
 
-    // 4. Determine whether session approval was granted, and at what width
-    const sessionGrant =
-      gateResult.action === "allow" ? gateResult.sessionGrant : undefined;
+  private escalate(gate: ResolvedGate): Promise<PermissionPromptDecision> {
+    const { descriptor, check } = gate;
+    return this.prompter.escalate({
+      requestId: gate.requestId,
+      payload: descriptor.payload,
+      ...descriptor.promptDetails,
+      origin: check.origin,
+      ...(check.ruleFloor === undefined ? {} : { ruleFloor: check.ruleFloor }),
+      ...(descriptor.sessionApproval
+        ? { sessionApproval: descriptor.sessionApproval.toForwardedData() }
+        : {}),
+    });
+  }
 
-    // 5. Emit decision event
-    this.emitDecision(
-      requestId,
-      buildDecisionEvent(
-        descriptor.decision,
-        check,
-        agentName,
-        gateResult.decidedBy,
-        {
-          approved: gateResult.action === "allow",
-          forSession: sessionGrant !== undefined,
-        },
-      ),
-    );
-
-    // 6. Record session approval — tell the store; it owns the per-pattern loop
-    // A present grant already implies gateResult.action === "allow". An answer
-    // to an ask a link narrowed names its own grants: the human was shown
-    // those, not the descriptor's suggestion for the whole ask.
+  /**
+   * Record the session grant a human's answer carried, at the width it named.
+   *
+   * A present grant already implies an allow. An answer to an ask a link
+   * narrowed names its own grants: the human was shown those, not the
+   * descriptor's suggestion for the whole ask.
+   */
+  private recordSessionGrant(
+    descriptor: GateDescriptor,
+    gateResult: PermissionGateResult,
+  ): void {
+    if (
+      gateResult.action !== "allow" ||
+      gateResult.sessionGrant === undefined
+    ) {
+      return;
+    }
+    const { sessionGrant } = gateResult;
     const approval =
-      sessionGrant?.grants === undefined
+      sessionGrant.grants === undefined
         ? descriptor.sessionApproval
         : SessionApproval.forGrants(sessionGrant.grants);
-    if (sessionGrant && approval?.isRecordable) {
+    if (approval?.isRecordable) {
       // Only a human's answer grants for the session: at this node's own
       // dialog, or at another session's, for an ask this node forwarded.
       this.recorder.recordSessionApproval(
@@ -223,11 +334,5 @@ export class GateRunner {
         gateResult.decidedBy.kind === "forwarded" ? "forwarded" : "prompt",
       );
     }
-
-    if (gateResult.action === "block") {
-      return { action: "block", reason: gateResult.reason };
-    }
-
-    return { action: "allow" };
   }
 }

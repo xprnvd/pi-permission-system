@@ -3,6 +3,7 @@ import { getAgentDir, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { PURE_READER_CORE } from "#src/access-intent/bash/command-effects";
 import { warmBashParser } from "#src/access-intent/bash/parser";
 import { WRAPPER_COMMAND_NAMES } from "#src/access-intent/bash/wrapper-analysis";
+import { AncestorNodes } from "#src/authority/ancestor-nodes";
 import { AskDialogQueue } from "#src/authority/ask-dialog-queue";
 import { AuthorizerChainAudit } from "#src/authority/authorizer-chain-audit";
 import {
@@ -20,7 +21,6 @@ import {
 } from "#src/authority/forwarding-liveness";
 import { ForwardingManager } from "#src/authority/forwarding-manager";
 import {
-  AncestorNodes,
   InheritingToolAccessExtractorLookup,
   InheritingToolInputFormatterLookup,
 } from "#src/authority/inherited-registrations";
@@ -37,6 +37,12 @@ import {
 import { SubagentDetection } from "#src/authority/subagent-detection";
 import { subscribeSubagentLifecycle } from "#src/authority/subagent-lifecycle-events";
 import { getSubagentSessionRegistry } from "#src/authority/subagent-registry";
+import { registerUnrestrictedCommand } from "#src/authority/unrestricted-command";
+import { UnrestrictedMode } from "#src/authority/unrestricted-mode";
+import {
+  getUnrestrictedSessionRegistry,
+  type SpawnedCoverage,
+} from "#src/authority/unrestricted-registry";
 import { ConfigFileReader } from "#src/config/config-file-reader";
 import { ConfigIssueReporter } from "#src/config/config-issue-reporter";
 import { registerPermissionSystemCommand } from "#src/config/config-modal";
@@ -77,6 +83,9 @@ import { getPermissionsService, type PermissionsService } from "./service";
 
 /** The launch flag that turns auto-approve on: `pi --auto-approve`. */
 const AUTO_APPROVE_FLAG = "auto-approve";
+
+/** The launch flag that turns unrestricted mode on: `pi --unrestricted`. */
+const UNRESTRICTED_FLAG = "unrestricted";
 
 export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
   const agentDir = getAgentDir();
@@ -171,6 +180,15 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
   const autoApproval = new AutoApproval(
     () => pi.getFlag(AUTO_APPROVE_FLAG) === true,
   );
+
+  // `--unrestricted` allows every check that resolves to deny or ask, for this
+  // node and its in-process subagents (ADR 0016 §6). Read at session start, for
+  // the same reason as `--auto-approve`.
+  pi.registerFlag(UNRESTRICTED_FLAG, {
+    type: "boolean",
+    description:
+      "Allow every tool call, denies included, in this session and its in-process subagents; every call is still logged",
+  });
 
   // The filesystem half of the serving announcement. `servingRegistry` reaches
   // an in-process child through `globalThis`; a child in its own process shares
@@ -347,6 +365,23 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
     [unsubSubagentLifecycle],
   );
 
+  // This node's unrestricted scopes, in memory only, like auto-approve's. It
+  // publishes itself in the process-global registry for its in-process
+  // descendants, and reads its own ancestors' entries for a `spawned` scope
+  // that covers it; the entry is the one mode fact that crosses a node
+  // boundary (ADR 0016 §6).
+  const unrestrictedRegistry = getUnrestrictedSessionRegistry();
+  const unrestrictedMode = new UnrestrictedMode(
+    () => pi.getFlag(UNRESTRICTED_FLAG) === true,
+    unrestrictedRegistry,
+    new AncestorNodes<SpawnedCoverage>(
+      serviceLifecycle,
+      subagentRegistry,
+      (sessionId) => unrestrictedRegistry.get(sessionId),
+    ),
+  );
+  registerUnrestrictedCommand(pi, { mode: unrestrictedMode });
+
   const toolRegistry = {
     getAll: () => pi.getAllTools(),
     getActive: () => pi.getActiveTools(),
@@ -372,6 +407,7 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
     configIssueReporter,
     askDialogQueue,
     autoApproval,
+    unrestrictedMode,
   );
   const turnPrep = new SessionTurnPrep(
     session,
@@ -389,6 +425,7 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
     logger,
     subagentDetection,
     policyIssueReporter,
+    unrestrictedMode,
   );
 
   const gateRunner = new GateRunner(
@@ -396,6 +433,7 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
     sessionRules,
     authorizerSelection,
     reporter,
+    unrestrictedMode,
   );
   // This node's ancestors in the current process. The gates read their
   // fact-shaping registrations through the inheriting lookups below, so a
@@ -403,7 +441,7 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
   // tool touches (ADR 0012 decision 1, the fact-shaping clause; #793).
   // Registration itself is untouched: the service's registrars still write to
   // the undecorated registries, so an entry lands in this node alone.
-  const ancestorNodes = new AncestorNodes(
+  const ancestorNodes = new AncestorNodes<PermissionsService>(
     serviceLifecycle,
     subagentRegistry,
     getPermissionsService,

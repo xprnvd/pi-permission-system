@@ -8,7 +8,7 @@
  * removed or renamed without a semver-major version bump.
  */
 
-import type { AutoApproveSetter } from "#src/authority/decider";
+import type { RuntimeModeSetter } from "#src/authority/decider";
 import type { PromptRequestFacts } from "#src/presentation/prompt-payload";
 import type { RuleFloor, RuleOrigin } from "#src/types";
 
@@ -140,6 +140,11 @@ export type PermissionDecisionResolution =
   | "user_approved_for_session"
   | "user_denied"
   | "auto_approved"
+  /**
+   * Unrestricted mode allowed a check that resolved `deny` or `ask`; no rule
+   * held and nobody was asked.
+   */
+  | "unrestricted"
   | "confirmation_unavailable"
   /**
    * A human was shown the prompt and nobody answered within the configured
@@ -182,12 +187,12 @@ export interface PermissionDecisionEvent {
   /** Matched pattern from the winning rule (when available). */
   matchedPattern: string | null;
   /**
-   * What turned on the runtime mode that decided: the `--auto-approve` launch
-   * flag or the session command, read from the decider inside the session that
-   * decided. `null` when no runtime mode decided. The decider itself stays off
+   * What turned on the runtime mode that decided (auto-approve or
+   * unrestricted): its launch flag or its session command, read from the
+   * decider inside the session that decided. `null` when no runtime mode decided. The decider itself stays off
    * the bus (ADR 0011 §6); this is the one fact of it the event carries.
    */
-  setter: AutoApproveSetter | null;
+  setter: RuntimeModeSetter | null;
   /**
    * Forwarding context for a decision this session made while serving another
    * session's forwarded request; absent on an ordinary local decision.

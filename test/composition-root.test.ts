@@ -70,6 +70,9 @@ const SERVING_REGISTRY_KEY = Symbol.for(
 const SESSION_SERVICES_KEY = Symbol.for(
   "@gotgenes/pi-permission-system:session-services",
 );
+const UNRESTRICTED_REGISTRY_KEY = Symbol.for(
+  "@gotgenes/pi-permission-system:unrestricted-registry",
+);
 
 /** The six events the factory must register a handler for. */
 const EXPECTED_HANDLERS = [
@@ -105,6 +108,8 @@ afterEach(() => {
   delete store[SERVING_REGISTRY_KEY];
   // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- Symbol-keyed global property
   delete store[SESSION_SERVICES_KEY];
+  // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- Symbol-keyed global property
+  delete store[UNRESTRICTED_REGISTRY_KEY];
   vi.unstubAllEnvs();
   rmSync(agentDir, { recursive: true, force: true });
 });
@@ -2917,6 +2922,297 @@ describe("auto-approve, set by --auto-approve or /permission-system:auto-approve
 
       expect(prompts).toHaveLength(1);
       rmSync(first.cwd, { recursive: true, force: true });
+    });
+  });
+});
+
+describe("unrestricted, set by --unrestricted or /permission-system:unrestricted", () => {
+  const UNRESTRICTED_COMMAND = "permission-system:unrestricted";
+  const TOOLS = ["bash", "read", "write"];
+  const policy = {
+    permission: {
+      "*": "allow",
+      bash: { "*": "allow", "git push": "ask", "rm *": "deny" },
+      path: { "*secret*": "deny" },
+      write: "deny",
+    },
+  };
+
+  async function bootNode(
+    options: {
+      flag?: boolean;
+      prompts?: string[];
+      config?: Record<string, unknown>;
+    } = {},
+  ): Promise<{ pi: ReturnType<typeof makeFakePi>; ctx: unknown; cwd: string }> {
+    writeGlobalConfig(options.config ?? policy);
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-unrestricted-cwd-"));
+    const pi = bootExtension(
+      makeFakePi({
+        toolNames: TOOLS,
+        flagValues: options.flag === true ? { unrestricted: true } : {},
+      }),
+    );
+    const { ctx } = makeUiCtx(cwd, options.prompts ?? []);
+    await fireSessionStart(pi, ctx);
+    return { pi, ctx, cwd };
+  }
+
+  async function fireTool(
+    pi: ReturnType<typeof makeFakePi>,
+    ctx: unknown,
+    toolName: string,
+    input: Record<string, unknown>,
+  ): Promise<boolean> {
+    const result = (await pi.fire(
+      "tool_call",
+      { toolName, toolCallId: "unrestricted-1", input },
+      ctx,
+    )) as { block?: true };
+    return result.block === true;
+  }
+
+  function fireBash(
+    pi: ReturnType<typeof makeFakePi>,
+    ctx: unknown,
+    command: string,
+  ): Promise<boolean> {
+    return fireTool(pi, ctx, "bash", { command });
+  }
+
+  async function runCommand(
+    pi: ReturnType<typeof makeFakePi>,
+    ctx: unknown,
+    args: string,
+  ): Promise<void> {
+    const command = pi.commands.get(UNRESTRICTED_COMMAND) as {
+      handler: (args: string, ctx: unknown) => Promise<void>;
+    };
+    await command.handler(args, ctx);
+  }
+
+  function unrestrictedEntries(): Record<string, unknown>[] {
+    return (readReviewLog() as Record<string, unknown>[]).filter(
+      (entry) => entry.event === "permission_request.unrestricted",
+    );
+  }
+
+  it("registers the launch flag and the session command", () => {
+    const pi = bootExtension();
+
+    expect(pi.flags.has("unrestricted")).toBe(true);
+    expect(pi.commands.has(UNRESTRICTED_COMMAND)).toBe(true);
+  });
+
+  describe("under the launch flag", () => {
+    it("runs a command a rule denies, recording the deny it overrode and the flag", async () => {
+      const { pi, ctx, cwd } = await bootNode({ flag: true });
+
+      expect(await fireBash(pi, ctx, "rm -rf build")).toBe(false);
+
+      const entries = unrestrictedEntries();
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({
+        resolution: "unrestricted",
+        resolvedAction: "deny",
+        matchedPattern: "rm *",
+        decidedBy: { kind: "unrestricted", setter: "flag", scope: "own" },
+      });
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("runs an asking command without a prompt or a link", async () => {
+      const prompts: string[] = [];
+      const { pi, ctx, cwd } = await bootNode({
+        flag: true,
+        prompts,
+        config: { ...policy, authorizerChain: ["watching-judge"] },
+      });
+      const link = vi.fn(() => Promise.resolve({ kind: "defer" as const }));
+      getPermissionsService("ui-session")!.registerAuthorizer(
+        "watching-judge",
+        link,
+      );
+
+      const blocked = await fireBash(pi, ctx, "git push");
+
+      expect({ blocked, prompts }).toEqual({ blocked: false, prompts: [] });
+      expect(link).not.toHaveBeenCalled();
+      expect(unrestrictedEntries()[0]?.resolvedAction).toBe("ask");
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it.each([
+      ["an executed-command deny", "sudo rm x"],
+      ["the indirection-wrapper floor", "git status | xargs touch x"],
+      ["the unparseable-command sentinel", "> out.txt"],
+    ])("runs a command held by %s", async (_label, command) => {
+      const prompts: string[] = [];
+      const { pi, ctx, cwd } = await bootNode({ flag: true, prompts });
+
+      const blocked = await fireBash(pi, ctx, command);
+
+      expect({ blocked, prompts }).toEqual({ blocked: false, prompts: [] });
+      expect(unrestrictedEntries().length).toBeGreaterThan(0);
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("reads a path a rule denies", async () => {
+      const { pi, ctx, cwd } = await bootNode({ flag: true });
+
+      expect(
+        await fireTool(pi, ctx, "read", { path: join(cwd, "secret.txt") }),
+      ).toBe(false);
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("offers a fully denied tool at the next prompt", async () => {
+      const { pi, ctx, cwd } = await bootNode({ flag: true });
+
+      await pi.fire(
+        "before_agent_start",
+        {
+          systemPrompt: "",
+          systemPromptOptions: makePromptOptions({ cwd }),
+        },
+        ctx,
+      );
+
+      expect(pi.setActiveTools).toHaveBeenLastCalledWith(TOOLS);
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("blocks a denied command again after the command turns it off", async () => {
+      const { pi, ctx, cwd } = await bootNode({ flag: true });
+
+      await runCommand(pi, ctx, "off");
+
+      expect(await fireBash(pi, ctx, "rm -rf build")).toBe(true);
+      rmSync(cwd, { recursive: true, force: true });
+    });
+  });
+
+  describe("set by the session command", () => {
+    it("runs a denied command after on own, naming the command as setter", async () => {
+      const { pi, ctx, cwd } = await bootNode();
+      expect(await fireBash(pi, ctx, "rm -rf build")).toBe(true);
+
+      await runCommand(pi, ctx, "on own");
+
+      expect(await fireBash(pi, ctx, "rm -rf build")).toBe(false);
+      expect(unrestrictedEntries()[0]?.decidedBy).toEqual({
+        kind: "unrestricted",
+        setter: "command",
+        scope: "own",
+      });
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("does not carry over into the next same-cwd session", async () => {
+      const first = await bootNode();
+      await runCommand(first.pi, first.ctx, "on own");
+      await first.pi.fire("session_shutdown", {}, first.ctx);
+
+      // The cached factory runs again for the next session.
+      const second = bootExtension(makeFakePi({ toolNames: TOOLS }));
+      await fireSessionStart(second, first.ctx);
+
+      expect(await fireBash(second, first.ctx, "rm -rf build")).toBe(true);
+      rmSync(first.cwd, { recursive: true, force: true });
+    });
+  });
+
+  describe("inherited by in-process subagents", () => {
+    /**
+     * Boot a parent on its own bus, then a child (and optionally a grandchild)
+     * announced on its parent's bus, each on a bus of its own, as in production.
+     */
+    async function bootFamily(
+      parentArgs: string | null,
+      options: { flag?: boolean; grandchild?: boolean } = {},
+    ): Promise<{
+      parent: { pi: ReturnType<typeof makeFakePi>; ctx: unknown };
+      leaf: { pi: ReturnType<typeof makeFakePi>; ctx: unknown };
+      cwd: string;
+    }> {
+      writeGlobalConfig(policy);
+      const cwd = mkdtempSync(join(tmpdir(), "pi-perm-unrestricted-family-"));
+      const parentBus = createEventBus();
+      const parentPi = bootExtension(
+        makeFakePi({
+          events: parentBus,
+          toolNames: TOOLS,
+          flagValues: options.flag === true ? { unrestricted: true } : {},
+        }),
+      );
+      const { ctx: parentCtx } = makeUiCtx(cwd, []);
+      await fireSessionStart(parentPi, parentCtx);
+      if (parentArgs !== null) {
+        await runCommand(parentPi, parentCtx, parentArgs);
+      }
+
+      const childBus = createEventBus();
+      const childPi = bootExtension(
+        makeFakePi({ events: childBus, toolNames: TOOLS }),
+      );
+      parentBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+        sessionId: "child-1",
+        parentSessionId: "ui-session",
+      });
+      const childCtx = makeChildCtx(cwd, "child-1");
+      await fireSessionStart(childPi, childCtx);
+      let leaf = { pi: childPi, ctx: childCtx };
+
+      if (options.grandchild === true) {
+        const grandchildPi = bootExtension(
+          makeFakePi({ events: createEventBus(), toolNames: TOOLS }),
+        );
+        childBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+          sessionId: "grandchild-1",
+          parentSessionId: "child-1",
+        });
+        const grandchildCtx = makeChildCtx(cwd, "grandchild-1");
+        await fireSessionStart(grandchildPi, grandchildCtx);
+        leaf = { pi: grandchildPi, ctx: grandchildCtx };
+      }
+      return { parent: { pi: parentPi, ctx: parentCtx }, leaf, cwd };
+    }
+
+    it("runs a child's denied command when the parent covers spawned, naming the spawned scope", async () => {
+      const { leaf, cwd } = await bootFamily(null, { flag: true });
+
+      expect(await fireBash(leaf.pi, leaf.ctx, "rm -rf build")).toBe(false);
+      expect(unrestrictedEntries()[0]?.decidedBy).toEqual({
+        kind: "unrestricted",
+        setter: "flag",
+        scope: "spawned",
+      });
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("leaves a child restricted when the parent covers only its own calls", async () => {
+      const { parent, leaf, cwd } = await bootFamily("on own");
+
+      expect(await fireBash(parent.pi, parent.ctx, "rm -rf build")).toBe(false);
+      expect(await fireBash(leaf.pi, leaf.ctx, "rm -rf build")).toBe(true);
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("restricts a running child at its next call once the parent turns spawned off", async () => {
+      const { parent, leaf, cwd } = await bootFamily("on");
+      expect(await fireBash(leaf.pi, leaf.ctx, "rm -rf build")).toBe(false);
+
+      await runCommand(parent.pi, parent.ctx, "off spawned");
+
+      expect(await fireBash(leaf.pi, leaf.ctx, "rm -rf build")).toBe(true);
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("covers a grandchild through a child that turned nothing on", async () => {
+      const { leaf, cwd } = await bootFamily("on both", { grandchild: true });
+
+      expect(await fireBash(leaf.pi, leaf.ctx, "rm -rf build")).toBe(false);
+      rmSync(cwd, { recursive: true, force: true });
     });
   });
 });

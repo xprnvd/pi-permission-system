@@ -24,14 +24,20 @@ import type {
 /** Which human-facing surface the operator answered on. */
 export type UserDecisionSurface = "dialog" | "select";
 
-/** What turned auto-approve on: the `--auto-approve` launch flag, or the session command. */
-export type AutoApproveSetter = "flag" | "command";
+/** What turned a runtime mode on: its launch flag, or its session command. */
+export type RuntimeModeSetter = "flag" | "command";
 
 /**
  * Which asks an auto-approve scope covers: this node's own, every forwarded
  * one, or the forwarded asks of one requesting agent.
  */
 export type AutoApproveScopeKind = "own" | "forwarded" | "agent";
+
+/**
+ * Which tool calls an unrestricted scope covers: this node's own, or those of
+ * every in-process descendant.
+ */
+export type UnrestrictedScopeKind = "own" | "spawned";
 
 export type Decider =
   /** A human ruled, at the inline dialog or the `select`/`input` fallback. */
@@ -60,8 +66,19 @@ export type Decider =
    */
   | {
       kind: "auto_approve";
-      setter: AutoApproveSetter;
+      setter: RuntimeModeSetter;
       scope: AutoApproveScopeKind;
+    }
+  /**
+   * Unrestricted mode allowed a check that resolved `deny` or `ask`, before
+   * any escalation. `setter` names what turned it on and `scope` which of its
+   * scopes covered the call: `own` for this node's mode, `spawned` for an
+   * in-process ancestor's.
+   */
+  | {
+      kind: "unrestricted";
+      setter: RuntimeModeSetter;
+      scope: UnrestrictedScopeKind;
     }
   /** A Pi infrastructure read, allowed by containment rather than by a rule. */
   | { kind: "infrastructure_read" }
@@ -162,6 +179,8 @@ function narrowDecider(
       return narrowSessionApproval(candidate);
     case "auto_approve":
       return narrowAutoApprove(candidate);
+    case "unrestricted":
+      return narrowUnrestricted(candidate);
     case "infrastructure_read":
       return { kind: "infrastructure_read" };
     case "unavailable":
@@ -189,13 +208,25 @@ function narrowUser(candidate: Record<string, unknown>): Decider | undefined {
 function narrowAutoApprove(
   candidate: Record<string, unknown>,
 ): Decider | undefined {
-  const setter = AUTO_APPROVE_SETTERS.find(
+  const setter = RUNTIME_MODE_SETTERS.find(
     (entry) => entry === candidate.setter,
   );
   const scope = AUTO_APPROVE_SCOPE_KINDS.find(
     (entry) => entry === candidate.scope,
   );
   return setter && scope ? { kind: "auto_approve", setter, scope } : undefined;
+}
+
+function narrowUnrestricted(
+  candidate: Record<string, unknown>,
+): Decider | undefined {
+  const setter = RUNTIME_MODE_SETTERS.find(
+    (entry) => entry === candidate.setter,
+  );
+  const scope = UNRESTRICTED_SCOPE_KINDS.find(
+    (entry) => entry === candidate.scope,
+  );
+  return setter && scope ? { kind: "unrestricted", setter, scope } : undefined;
 }
 
 function narrowUnanswered(
@@ -373,16 +404,21 @@ const SESSION_GRANTED_BY = {
   serving: true,
 } as const satisfies Record<SessionGrantedBy, true>;
 
-const AUTO_APPROVE_SETTERS = [
+const RUNTIME_MODE_SETTERS = [
   "flag",
   "command",
-] as const satisfies readonly AutoApproveSetter[];
+] as const satisfies readonly RuntimeModeSetter[];
 
 const AUTO_APPROVE_SCOPE_KINDS = [
   "own",
   "forwarded",
   "agent",
 ] as const satisfies readonly AutoApproveScopeKind[];
+
+const UNRESTRICTED_SCOPE_KINDS = [
+  "own",
+  "spawned",
+] as const satisfies readonly UnrestrictedScopeKind[];
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
