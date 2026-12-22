@@ -48,6 +48,183 @@ describe("SessionRules", () => {
     });
   });
 
+  describe("keyed by surface and pattern", () => {
+    it("keeps one rule when the same surface and pattern is approved twice", () => {
+      const rules = new SessionRules();
+      rules.approve("bash", "git *", "prompt");
+      rules.approve("bash", "git *", "prompt");
+      expect(rules.getRuleset()).toEqual([
+        {
+          surface: "bash",
+          pattern: "git *",
+          action: "allow",
+          origin: { layer: "session", grantedBy: "prompt" },
+        },
+      ]);
+    });
+
+    it("moves a re-approved rule last, with the new origin", () => {
+      const rules = new SessionRules();
+      rules.approve("bash", "git *", "prompt");
+      rules.approve("bash", "npm *", "prompt");
+      rules.approve("bash", "git *", "serving");
+      expect(rules.getRuleset()).toEqual([
+        {
+          surface: "bash",
+          pattern: "npm *",
+          action: "allow",
+          origin: { layer: "session", grantedBy: "prompt" },
+        },
+        {
+          surface: "bash",
+          pattern: "git *",
+          action: "allow",
+          origin: { layer: "session", grantedBy: "serving" },
+        },
+      ]);
+    });
+
+    it("keeps the same pattern on two surfaces apart", () => {
+      const rules = new SessionRules();
+      rules.approve("read", "/a/*", "prompt");
+      rules.approve("path_read", "/a/*", "prompt");
+      expect(
+        rules.getRuleset().map(({ surface, pattern }) => [surface, pattern]),
+      ).toEqual([
+        ["read", "/a/*"],
+        ["path_read", "/a/*"],
+      ]);
+    });
+
+    it("keys a bare family approval per member, so re-approving one member moves only it", () => {
+      const rules = new SessionRules();
+      rules.approve("path", "/a/*", "prompt");
+      rules.approve("path_read", "/a/*", "forwarded");
+      expect(
+        rules
+          .getRuleset()
+          .map(({ surface, origin }) => [
+            surface,
+            origin.layer === "session" ? origin.grantedBy : origin.layer,
+          ]),
+      ).toEqual([
+        ["path_write", "prompt"],
+        ["path_read", "forwarded"],
+      ]);
+    });
+  });
+
+  describe("remove", () => {
+    it("drops the rule keyed by surface and pattern and returns it", () => {
+      const rules = new SessionRules();
+      rules.approve("bash", "git *", "prompt");
+      rules.approve("bash", "npm *", "serving");
+
+      expect(rules.remove("bash", "git *")).toEqual({
+        surface: "bash",
+        pattern: "git *",
+        action: "allow",
+        origin: { layer: "session", grantedBy: "prompt" },
+      });
+      expect(
+        rules.getRuleset().map(({ surface, pattern }) => [surface, pattern]),
+      ).toEqual([["bash", "npm *"]]);
+    });
+
+    it("returns undefined and changes nothing for an absent key", () => {
+      const rules = new SessionRules();
+      rules.approve("bash", "git *", "prompt");
+
+      expect(rules.remove("read", "git *")).toBeUndefined();
+      expect(rules.getRuleset()).toHaveLength(1);
+    });
+
+    it("removes one member of a family grant and leaves its sibling", () => {
+      const rules = new SessionRules();
+      rules.approve("path", "/a/*", "prompt");
+
+      rules.remove("path_read", "/a/*");
+
+      expect(
+        rules.getRuleset().map(({ surface, pattern }) => [surface, pattern]),
+      ).toEqual([["path_write", "/a/*"]]);
+    });
+  });
+
+  describe("setAction", () => {
+    it("gives the rule the new action, granted by the command, and returns before and after", () => {
+      const rules = new SessionRules();
+      rules.approve("bash", "git *", "prompt");
+
+      expect(rules.setAction("bash", "git *", "deny")).toEqual({
+        before: {
+          surface: "bash",
+          pattern: "git *",
+          action: "allow",
+          origin: { layer: "session", grantedBy: "prompt" },
+        },
+        after: {
+          surface: "bash",
+          pattern: "git *",
+          action: "deny",
+          origin: { layer: "session", grantedBy: "command" },
+        },
+      });
+    });
+
+    it("moves the edited rule last", () => {
+      const rules = new SessionRules();
+      rules.approve("bash", "git *", "prompt");
+      rules.approve("bash", "npm *", "prompt");
+
+      rules.setAction("bash", "git *", "ask");
+
+      expect(rules.getRuleset()).toEqual([
+        {
+          surface: "bash",
+          pattern: "npm *",
+          action: "allow",
+          origin: { layer: "session", grantedBy: "prompt" },
+        },
+        {
+          surface: "bash",
+          pattern: "git *",
+          action: "ask",
+          origin: { layer: "session", grantedBy: "command" },
+        },
+      ]);
+    });
+
+    it("returns undefined and changes nothing for an absent key", () => {
+      const rules = new SessionRules();
+      rules.approve("bash", "git *", "prompt");
+
+      expect(rules.setAction("bash", "npm *", "deny")).toBeUndefined();
+      expect(rules.getRuleset()).toEqual([
+        {
+          surface: "bash",
+          pattern: "git *",
+          action: "allow",
+          origin: { layer: "session", grantedBy: "prompt" },
+        },
+      ]);
+    });
+
+    it("edits one member of a family grant and leaves its sibling", () => {
+      const rules = new SessionRules();
+      rules.approve("path", "/a/*", "prompt");
+
+      rules.setAction("path_read", "/a/*", "deny");
+
+      expect(
+        rules.getRuleset().map(({ surface, action }) => [surface, action]),
+      ).toEqual([
+        ["path_write", "allow"],
+        ["path_read", "deny"],
+      ]);
+    });
+  });
+
   describe("directional sugar expansion", () => {
     it("records an approval on a bare family surface as one rule per member", () => {
       const rules = new SessionRules();

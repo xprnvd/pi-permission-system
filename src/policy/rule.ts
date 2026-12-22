@@ -12,10 +12,11 @@ export interface ScopedPolicyFile {
 
 /**
  * How a session rule was granted: by the human at this node's own prompt, by
- * an answer another session sent back for an ask this node forwarded, or by
- * the human at this node's prompt while serving a subagent's forwarded ask.
+ * an answer another session sent back for an ask this node forwarded, by the
+ * human at this node's prompt while serving a subagent's forwarded ask, or by
+ * the human editing the rule in the rules view.
  */
-export type SessionGrantedBy = "prompt" | "forwarded" | "serving";
+export type SessionGrantedBy = "prompt" | "forwarded" | "serving" | "command";
 
 /**
  * The policy source a rule came from, at the finest grain known: its layer
@@ -64,16 +65,6 @@ export interface Rule {
   origin: RuleOrigin;
   /** Set when a floor rewrote this rule's action; the origin is kept. */
   floor?: RuleFloor;
-}
-
-/** A rule a policy file contributed: one in the config layer. */
-export type ConfigRule = Rule & {
-  origin: Extract<RuleOrigin, { layer: "config" }>;
-};
-
-/** Whether `rule` is in the config layer. */
-export function isConfigRule(rule: Rule): rule is ConfigRule {
-  return rule.origin.layer === "config";
 }
 
 /** An ordered list of rules. Later rules take priority (last-match-wins). */

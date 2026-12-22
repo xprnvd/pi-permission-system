@@ -23,19 +23,18 @@ import {
 import { type PathFlavor, posixPathFlavor } from "#src/path/path-flavor";
 import type { PermissionCheckResult, PermissionState } from "#src/types";
 import {
-  type ConfigRule,
   denyPatternsCoveredBy,
   evaluate,
   evaluateAnyValue,
   evaluateWithSessionLayer,
   floorAllowsToAsk,
-  isConfigRule,
   isSurfaceFullyDenied,
   type Rule,
   type RuleMatch,
   type Ruleset,
   type ScopeName,
 } from "./rule";
+import { listRulesInEffect, type RuleInEffect } from "./rules-in-effect";
 import { composeScopes } from "./scope-composition";
 import {
   composeRuleset,
@@ -103,6 +102,7 @@ export interface ScopedPermissionManager {
     agentName?: string,
   ): string[];
   getPolicyIssues(agentName?: string): string[];
+  rulesInEffect(sessionRules: Ruleset, agentName?: string): RuleInEffect[];
 }
 
 export interface PermissionManagerOptions {
@@ -260,14 +260,13 @@ export class PermissionManager implements ScopedPermissionManager {
   }
 
   /**
-   * Return the composed config-layer rules for the given agent scope.
-   * Used by the `/permission-system show` command to display effective rules
-   * with their origin annotations.
-   * Session rules are not included — they are runtime-only.
+   * Every rule in effect for `agentName` with `sessionRules`, in evaluation
+   * order: the composed rules (the fail-closed floor applied), then the
+   * session rules (see {@link listRulesInEffect}).
    */
-  getComposedConfigRules(agentName?: string): ConfigRule[] {
+  rulesInEffect(sessionRules: Ruleset, agentName?: string): RuleInEffect[] {
     const { composedRules } = this.resolvePermissions(agentName);
-    return composedRules.filter(isConfigRule);
+    return listRulesInEffect(composedRules, sessionRules, this.flavor);
   }
 
   /**

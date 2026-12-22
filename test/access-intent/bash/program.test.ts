@@ -345,6 +345,20 @@ describe("BashProgram", () => {
       expect(fileCandidate?.path.value()).toBe("src/foo.ts");
     });
 
+    it("resolves a relative token beneath home after a cd there", async () => {
+      const program = await BashProgram.parse(
+        "cd ~/x && cat src/a.ts",
+        normalizer,
+      );
+      const fileCandidate = program
+        .pathRuleCandidates()
+        .find((candidate) => candidate.token === "src/a.ts");
+      expect(fileCandidate?.path.matchValues()).toEqual([
+        `${homedir()}/x/src/a.ts`,
+        "src/a.ts",
+      ]);
+    });
+
     it("keeps an unknown-cd token literal-only even when it would resolve a symlink (#393)", async () => {
       // A canonical alias here would resolve against the wrong (unknown) base.
       realpathSync.mockImplementation(() => "/somewhere/else");
@@ -475,12 +489,10 @@ describe("BashProgram", () => {
 
       it("does not make a revision range a rule candidate after an unknown cd", async () => {
         const program = await BashProgram.parse(
-          "cd ~/x && git log v1..v2",
+          'cd "$DIR" && git log v1..v2',
           probeNormalizer,
         );
-        expect(program.pathRuleCandidates().map(({ token }) => token)).toEqual([
-          "~/x",
-        ]);
+        expect(program.pathRuleCandidates()).toEqual([]);
       });
 
       it("does not double-promote a token the shape gate already accepts", async () => {

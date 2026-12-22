@@ -166,6 +166,7 @@ function makeBaseCtx(
     notify?: CtxNotify;
     isProjectTrusted?: boolean;
     sessionName?: string;
+    custom?: unknown;
   } = {},
 ): unknown {
   const trusted = options.isProjectTrusted ?? true;
@@ -185,6 +186,7 @@ function makeBaseCtx(
       select:
         options.select ?? (async (): Promise<string | undefined> => undefined),
       input: async (): Promise<string | undefined> => undefined,
+      ...(options.custom === undefined ? {} : { custom: options.custom }),
     },
   };
 }
@@ -230,6 +232,19 @@ function fireSessionStart(
   ctx: unknown,
 ): Promise<unknown> {
   return pi.fire("session_start", { reason: "start" }, ctx);
+}
+
+/** Run the handler of the slash command registered as `commandName`. */
+async function runCommand(
+  pi: ReturnType<typeof makeFakePi>,
+  ctx: unknown,
+  commandName: string,
+  args: string,
+): Promise<void> {
+  const command = pi.commands.get(commandName) as {
+    handler: (args: string, ctx: unknown) => Promise<void>;
+  };
+  await command.handler(args, ctx);
 }
 
 /**
@@ -2371,6 +2386,143 @@ describe("a session rule names how it was granted", () => {
   });
 });
 
+describe("the package's commands", () => {
+  it("registers every command in the /permission-system: namespace, with no bare /permission-system", () => {
+    const pi = bootExtension();
+
+    expect([...pi.commands.keys()].toSorted()).toEqual([
+      "permission-system:auto-approve",
+      "permission-system:rules",
+      "permission-system:settings",
+      "permission-system:unrestricted",
+    ]);
+  });
+});
+
+describe("the rules view, /permission-system:rules", () => {
+  const RULES_COMMAND = "permission-system:rules";
+
+  it("registers the command", () => {
+    const pi = bootExtension();
+
+    expect(pi.commands.has(RULES_COMMAND)).toBe(true);
+  });
+
+  it("lists the rules in effect, without a UI, through notify", async () => {
+    writeGlobalConfig({
+      permission: { "*": "allow", bash: { "git *": "ask" } },
+    });
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-rules-cwd-"));
+    const pi = bootExtension(makeFakePi({ toolNames: ["bash"] }));
+    const notify = vi.fn<CtxNotify>();
+    const ctx = makeBaseCtx(cwd, "rules-session", { hasUI: false, notify });
+    await fireSessionStart(pi, ctx);
+
+    await runCommand(pi, ctx, RULES_COMMAND, "");
+
+    expect(notify).toHaveBeenCalledWith(
+      [
+        "Rules in effect, in evaluation order (2 of 2):",
+        "1  allow  *  *  default (global)",
+        "2  ask  bash  git *  global",
+      ].join("\n"),
+      "info",
+    );
+
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it("a session grant changed to deny in the view blocks the next call, and the change is review-logged", async () => {
+    writeGlobalConfig({ permission: { "*": "allow", demo: "ask" } });
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-rules-edit-cwd-"));
+    const pi = bootExtension(makeFakePi({ toolNames: ["demo"] }));
+    const selectionKeys: Record<string, string> = {
+      "tui.select.confirm": "\r",
+      "tui.select.cancel": "\u001b",
+    };
+    const keyRuns = [["\r"], ["\u001b"]];
+    // The mode probe (the one mount without options) closes before it
+    // returns and takes no key run; the view takes the next one.
+    const custom = (
+      factory: (
+        tui: {
+          requestRender(): void;
+          terminal: { rows: number };
+          mode: "regular";
+        },
+        theme: { fg(color: string, text: string): string },
+        keybindings: { matches(data: string, action: string): boolean },
+        done: (choice: unknown) => void,
+      ) => { handleInput?(data: string): void },
+      options?: unknown,
+    ): Promise<unknown> =>
+      new Promise((resolve) => {
+        const view = factory(
+          {
+            requestRender: (): void => {},
+            terminal: { rows: 40 },
+            mode: "regular",
+          },
+          { fg: (_color, text) => text },
+          { matches: (data, action) => selectionKeys[action] === data },
+          resolve,
+        );
+        if (options === undefined) return;
+        for (const key of keyRuns.shift() ?? ["\u001b"]) {
+          view.handleInput?.(key);
+        }
+      });
+    // The gate's prompt picks "for this session" (options[1]); the view's
+    // action select picks "Deny".
+    const ctx = makeBaseCtx(cwd, "rules-edit-session", {
+      select: async (
+        _title: string,
+        options: string[],
+      ): Promise<string | undefined> =>
+        options.includes("Deny") ? "Deny" : options[1],
+      custom,
+    });
+    await fireSessionStart(pi, ctx);
+    const fireDemo = async (toolCallId: string): Promise<boolean> =>
+      (
+        (await pi.fire(
+          "tool_call",
+          { toolName: "demo", toolCallId, input: { foo: "bar" } },
+          ctx,
+        )) as { block?: true }
+      ).block === true;
+    expect(await fireDemo("demo-grant")).toBe(false);
+
+    await runCommand(pi, ctx, RULES_COMMAND, "session demo");
+
+    expect(await fireDemo("demo-after-edit")).toBe(true);
+    const changed = (readReviewLog() as Record<string, unknown>[])
+      .filter((entry) => entry.event === "session_rule.changed")
+      .map(({ surface, pattern, before, after }) => ({
+        surface,
+        pattern,
+        before,
+        after,
+      }));
+    expect(changed).toEqual([
+      {
+        surface: "demo",
+        pattern: "*",
+        before: {
+          action: "allow",
+          origin: { layer: "session", grantedBy: "prompt" },
+        },
+        after: {
+          action: "deny",
+          origin: { layer: "session", grantedBy: "command" },
+        },
+      },
+    ]);
+
+    rmSync(cwd, { recursive: true, force: true });
+  });
+});
+
 describe("tool-surface prose under a custom system prompt", () => {
   // Pi writes no tool list or rules when it builds the prompt from a custom
   // one. A root node leaves it that way; a subagent child, whose prompt is
@@ -2647,17 +2799,6 @@ describe("auto-approve, set by --auto-approve or /permission-system:auto-approve
     return { blocked, prompts };
   }
 
-  async function runCommand(
-    pi: ReturnType<typeof makeFakePi>,
-    ctx: unknown,
-    args: string,
-  ): Promise<void> {
-    const command = pi.commands.get(AUTO_APPROVE_COMMAND) as {
-      handler: (args: string, ctx: unknown) => Promise<void>;
-    };
-    await command.handler(args, ctx);
-  }
-
   const askingBash = { permission: { "*": "allow", bash: { "*": "ask" } } };
   const permissiveBash = {
     permission: { "*": "allow", bash: { "*": "allow" } },
@@ -2898,11 +3039,11 @@ describe("auto-approve, set by --auto-approve or /permission-system:auto-approve
       const prompts: string[] = [];
       const { pi, ctx, cwd } = await bootBashNode(askingBash, { prompts });
 
-      await runCommand(pi, ctx, "on own");
+      await runCommand(pi, ctx, AUTO_APPROVE_COMMAND, "on own");
       await fireBash(pi, ctx, "git push");
       expect(prompts).toEqual([]);
 
-      await runCommand(pi, ctx, "off");
+      await runCommand(pi, ctx, AUTO_APPROVE_COMMAND, "off");
       await fireBash(pi, ctx, "git push");
       expect(prompts).toHaveLength(1);
 
@@ -2912,7 +3053,7 @@ describe("auto-approve, set by --auto-approve or /permission-system:auto-approve
     it("does not carry over into the next same-cwd session", async () => {
       const prompts: string[] = [];
       const first = await bootBashNode(askingBash, { prompts });
-      await runCommand(first.pi, first.ctx, "on");
+      await runCommand(first.pi, first.ctx, AUTO_APPROVE_COMMAND, "on");
       await first.pi.fire("session_shutdown", {}, first.ctx);
 
       // The cached factory runs again for the next session.
@@ -2978,17 +3119,6 @@ describe("unrestricted, set by --unrestricted or /permission-system:unrestricted
     command: string,
   ): Promise<boolean> {
     return fireTool(pi, ctx, "bash", { command });
-  }
-
-  async function runCommand(
-    pi: ReturnType<typeof makeFakePi>,
-    ctx: unknown,
-    args: string,
-  ): Promise<void> {
-    const command = pi.commands.get(UNRESTRICTED_COMMAND) as {
-      handler: (args: string, ctx: unknown) => Promise<void>;
-    };
-    await command.handler(args, ctx);
   }
 
   function unrestrictedEntries(): Record<string, unknown>[] {
@@ -3085,7 +3215,7 @@ describe("unrestricted, set by --unrestricted or /permission-system:unrestricted
     it("blocks a denied command again after the command turns it off", async () => {
       const { pi, ctx, cwd } = await bootNode({ flag: true });
 
-      await runCommand(pi, ctx, "off");
+      await runCommand(pi, ctx, UNRESTRICTED_COMMAND, "off");
 
       expect(await fireBash(pi, ctx, "rm -rf build")).toBe(true);
       rmSync(cwd, { recursive: true, force: true });
@@ -3097,7 +3227,7 @@ describe("unrestricted, set by --unrestricted or /permission-system:unrestricted
       const { pi, ctx, cwd } = await bootNode();
       expect(await fireBash(pi, ctx, "rm -rf build")).toBe(true);
 
-      await runCommand(pi, ctx, "on own");
+      await runCommand(pi, ctx, UNRESTRICTED_COMMAND, "on own");
 
       expect(await fireBash(pi, ctx, "rm -rf build")).toBe(false);
       expect(unrestrictedEntries()[0]?.decidedBy).toEqual({
@@ -3110,7 +3240,7 @@ describe("unrestricted, set by --unrestricted or /permission-system:unrestricted
 
     it("does not carry over into the next same-cwd session", async () => {
       const first = await bootNode();
-      await runCommand(first.pi, first.ctx, "on own");
+      await runCommand(first.pi, first.ctx, UNRESTRICTED_COMMAND, "on own");
       await first.pi.fire("session_shutdown", {}, first.ctx);
 
       // The cached factory runs again for the next session.
@@ -3148,7 +3278,7 @@ describe("unrestricted, set by --unrestricted or /permission-system:unrestricted
       const { ctx: parentCtx } = makeUiCtx(cwd, []);
       await fireSessionStart(parentPi, parentCtx);
       if (parentArgs !== null) {
-        await runCommand(parentPi, parentCtx, parentArgs);
+        await runCommand(parentPi, parentCtx, UNRESTRICTED_COMMAND, parentArgs);
       }
 
       const childBus = createEventBus();
@@ -3202,7 +3332,12 @@ describe("unrestricted, set by --unrestricted or /permission-system:unrestricted
       const { parent, leaf, cwd } = await bootFamily("on");
       expect(await fireBash(leaf.pi, leaf.ctx, "rm -rf build")).toBe(false);
 
-      await runCommand(parent.pi, parent.ctx, "off spawned");
+      await runCommand(
+        parent.pi,
+        parent.ctx,
+        UNRESTRICTED_COMMAND,
+        "off spawned",
+      );
 
       expect(await fireBash(leaf.pi, leaf.ctx, "rm -rf build")).toBe(true);
       rmSync(cwd, { recursive: true, force: true });

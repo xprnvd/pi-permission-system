@@ -1,13 +1,18 @@
 import { surfaceFamilyMembers } from "#src/access-intent/path-surfaces";
-import type { Ruleset, SessionGrantedBy } from "#src/policy/rule";
+import type { Rule, Ruleset, SessionGrantedBy } from "#src/policy/rule";
 import type { SessionApproval } from "./session-approval";
 import type { SessionApprovalRecorder } from "./session-approval-recorder";
 
 /**
- * Ephemeral in-memory store of session-scoped permission approvals.
+ * Ephemeral in-memory store of the session layer's rules.
  *
- * Each approval is stored as a `Rule` with `action: "allow"`, making the
- * ruleset directly usable with `evaluate()` — no custom matching engine needed.
+ * An approval is stored as a `Rule` with `action: "allow"`; the rules view may
+ * then remove a rule or give it any action. The ruleset is directly usable
+ * with `evaluate()` — no custom matching engine needed.
+ *
+ * A rule is keyed by its surface and pattern: placing one removes any rule
+ * with the same key and appends it, so a re-grant moves the rule last and the
+ * latest decision wins among session rules.
  *
  * Cleared on session_shutdown — never persisted to disk.
  */
@@ -25,13 +30,47 @@ export class SessionRules implements SessionApprovalRecorder {
    */
   approve(surface: string, pattern: string, grantedBy: SessionGrantedBy): void {
     for (const target of surfaceFamilyMembers(surface) ?? [surface]) {
-      this.rules.push({
+      this.place({
         surface: target,
         pattern,
         action: "allow",
         origin: { layer: "session", grantedBy },
       });
     }
+  }
+
+  /**
+   * Remove the rule keyed by `surface` and `pattern`; returns it, or
+   * `undefined` when the session layer holds none.
+   */
+  remove(surface: string, pattern: string): Rule | undefined {
+    const removed = this.find(surface, pattern);
+    if (removed !== undefined) {
+      this.rules = this.rules.filter((rule) => rule !== removed);
+    }
+    return removed;
+  }
+
+  /**
+   * Give the rule keyed by `surface` and `pattern` a new action, moved last
+   * and granted by the command; returns it before and after, or `undefined`
+   * when the session layer holds none.
+   */
+  setAction(
+    surface: string,
+    pattern: string,
+    action: Rule["action"],
+  ): { before: Rule; after: Rule } | undefined {
+    const before = this.find(surface, pattern);
+    if (before === undefined) return undefined;
+    const after: Rule = {
+      surface,
+      pattern,
+      action,
+      origin: { layer: "session", grantedBy: "command" },
+    };
+    this.place(after);
+    return { before, after };
   }
 
   /** Return a defensive copy of the current session ruleset. */
@@ -59,5 +98,20 @@ export class SessionRules implements SessionApprovalRecorder {
   /** Remove all session approvals. */
   clear(): void {
     this.rules = [];
+  }
+
+  private find(surface: string, pattern: string): Rule | undefined {
+    return this.rules.find(
+      (rule) => rule.surface === surface && rule.pattern === pattern,
+    );
+  }
+
+  /** Append `rule`, replacing any rule with the same surface and pattern. */
+  private place(rule: Rule): void {
+    this.rules = this.rules.filter(
+      (existing) =>
+        existing.surface !== rule.surface || existing.pattern !== rule.pattern,
+    );
+    this.rules.push(rule);
   }
 }
