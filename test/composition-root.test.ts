@@ -26,7 +26,11 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import {
+  createEventBus,
+  formatSkillsForPrompt,
+  loadSkills,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { unregisteredLinkMessage } from "#src/authority/authorizer-chain-audit";
 import { childNodeAbsentMessage } from "#src/authority/child-node-audit";
@@ -4175,6 +4179,22 @@ describe("Pi infrastructure reads", () => {
     return result;
   }
 
+  it("gates a read through a symlink that leaves Pi's harness entries", async () => {
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "pi-perm-out-")));
+    writeFileSync(join(outside, "secret.txt"), "x");
+    mkdirSync(join(agentDir, "skills", "x"), { recursive: true });
+    const link = join(agentDir, "skills", "x", "notes.md");
+    symlinkSync(join(outside, "secret.txt"), link);
+
+    const result = await readOutcome(
+      { "*": "allow", external_directory_read: { "*": "deny" } },
+      link,
+    );
+
+    expect(result?.block).toBe(true);
+    rmSync(outside, { recursive: true, force: true });
+  });
+
   describe("under a targeted external_directory deny", () => {
     it("blocks a read the bypass would otherwise allow", async () => {
       const skill = join(agentDir, "git", "x", "SKILL.md");
@@ -4240,6 +4260,234 @@ describe("Pi infrastructure reads", () => {
   });
 });
 
+describe("a skill rule decides each read of the skill's files", () => {
+  let cwd: string;
+
+  beforeEach(() => {
+    cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-perm-skill-cwd-")));
+  });
+
+  afterEach(() => {
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  function writeFile(file: string, content: string): string {
+    const path = join(cwd, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content, "utf8");
+    return path;
+  }
+
+  function writeSkill(file: string, name: string, frontmatter = ""): string {
+    return writeFile(
+      file,
+      `---\nname: ${name}\ndescription: The ${name} skill.\n${frontmatter}---\n`,
+    );
+  }
+
+  /** Start a prompt whose skills are the ones Pi loads from the project. */
+  async function startPrompt(
+    permission: Record<string, unknown>,
+    flagValues: Record<string, boolean> = {},
+  ) {
+    writeGlobalConfig({ permission });
+    const prompts: string[] = [];
+    const { ctx } = makeUiCtx(cwd, prompts);
+    const pi = bootExtension(makeFakePi({ toolNames: ["read"], flagValues }));
+    await fireSessionStart(pi, ctx);
+    const { skills } = loadSkills({
+      cwd,
+      agentDir,
+      skillPaths: [cwd],
+      includeDefaults: false,
+    });
+    await pi.fire(
+      "before_agent_start",
+      {
+        systemPrompt: `You are an assistant.${formatSkillsForPrompt(skills)}`,
+        systemPromptOptions: makePromptOptions({ cwd, skills }),
+      },
+      ctx,
+    );
+    const read = async (path: string) =>
+      (await pi.fire(
+        "tool_call",
+        { toolName: "read", toolCallId: "tc-skill-read", input: { path } },
+        ctx,
+      )) as { block?: true; reason?: string };
+    return { read, prompts };
+  }
+
+  function editPolicy(permission: Record<string, unknown>): void {
+    advanceStamp(
+      getGlobalConfigPath(agentDir),
+      JSON.stringify({ ...DEFAULT_EXTENSION_CONFIG, permission }),
+    );
+  }
+
+  describe("a deny", () => {
+    it("blocks the skill's file and the files beside it, giving the rule's reason", async () => {
+      const skill = writeSkill("skills/librarian/SKILL.md", "librarian");
+      const notes = writeFile("skills/librarian/references/notes.md", "x");
+      const { read } = await startPrompt({
+        "*": "allow",
+        skill: {
+          librarian: { action: "deny", reason: "Use the docs instead." },
+        },
+      });
+
+      const results = [await read(skill), await read(notes)];
+
+      expect(results.map((result) => result.block)).toEqual([true, true]);
+      expect(results[0].reason).toContain("Use the docs instead.");
+    });
+
+    it("leaves the files beside a single-file skill readable", async () => {
+      const skill = writeSkill("single.md", "single");
+      const source = writeFile("src/index.ts", "x");
+      const { read } = await startPrompt({
+        "*": "allow",
+        skill: { single: "deny" },
+      });
+
+      expect((await read(skill)).block).toBe(true);
+      expect((await read(source)).block).toBeUndefined();
+    });
+
+    it("counts when it comes from the universal rule", async () => {
+      const skill = writeSkill("skills/librarian/SKILL.md", "librarian");
+      const { read } = await startPrompt({ "*": "deny", read: "allow" });
+
+      expect((await read(skill)).block).toBe(true);
+    });
+
+    it("gives way to a skill allow over the universal rule", async () => {
+      const skill = writeSkill("skills/librarian/SKILL.md", "librarian");
+      const { read } = await startPrompt({
+        "*": "deny",
+        read: "allow",
+        skill: "allow",
+      });
+
+      expect((await read(skill)).block).toBeUndefined();
+    });
+
+    it("is overridden by unrestricted mode", async () => {
+      const skill = writeSkill("skills/librarian/SKILL.md", "librarian");
+      const { read } = await startPrompt(
+        { "*": "allow", skill: { librarian: "deny" } },
+        { unrestricted: true },
+      );
+
+      expect((await read(skill)).block).toBeUndefined();
+    });
+  });
+
+  describe("for a skill reached through a link", () => {
+    function linkSkill(): { link: string; real: string } {
+      // Under a dot folder, which Pi's loader skips: only the link is a skill.
+      const real = writeSkill(".store/linked/SKILL.md", "linked");
+      mkdirSync(join(cwd, "skills"));
+      symlinkSync(dirname(real), join(cwd, "skills", "linked"));
+      return { link: join(cwd, "skills", "linked", "SKILL.md"), real };
+    }
+
+    it("blocks a read by its real path under a deny", async () => {
+      const { link, real } = linkSkill();
+      const { read } = await startPrompt({
+        "*": "allow",
+        skill: { linked: "deny" },
+      });
+
+      expect((await read(link)).block).toBe(true);
+      expect((await read(real)).block).toBe(true);
+    });
+
+    it("blocks a read of an allowed skill's file that links to a denied skill's", async () => {
+      const notes = writeSkill("skills/secret/notes.md", "open");
+      writeSkill("skills/secret/SKILL.md", "secret");
+      mkdirSync(join(cwd, "skills", "open"));
+      const link = join(cwd, "skills", "open", "SKILL.md");
+      symlinkSync(notes, link);
+      const { read } = await startPrompt({
+        "*": "allow",
+        skill: { secret: "deny" },
+      });
+
+      expect((await read(link)).block).toBe(true);
+    });
+
+    it("prompts for a read by its real path under an ask", async () => {
+      const { real } = linkSkill();
+      const { read, prompts } = await startPrompt({
+        "*": "allow",
+        skill: { linked: "ask" },
+      });
+
+      expect((await read(real)).block).toBeUndefined();
+      expect(prompts).toHaveLength(1);
+    });
+  });
+
+  describe("for a skill hidden from the model", () => {
+    function writeHiddenSkill(): string {
+      return writeSkill(
+        "skills/manual/SKILL.md",
+        "manual",
+        "disable-model-invocation: true\n",
+      );
+    }
+
+    it("blocks under a deny", async () => {
+      const skill = writeHiddenSkill();
+      const { read } = await startPrompt({
+        "*": "allow",
+        skill: { manual: "deny" },
+      });
+
+      expect((await read(skill)).block).toBe(true);
+    });
+
+    it("prompts under an ask", async () => {
+      const skill = writeHiddenSkill();
+      const { read, prompts } = await startPrompt({
+        "*": "allow",
+        skill: { manual: "ask" },
+      });
+
+      expect((await read(skill)).block).toBeUndefined();
+      expect(prompts).toHaveLength(1);
+    });
+  });
+
+  describe("as the rule stands when the call is made", () => {
+    it("blocks the next read after an allow is edited to a deny", async () => {
+      const skill = writeSkill("skills/librarian/SKILL.md", "librarian");
+      const { read } = await startPrompt({ "*": "allow" });
+      expect((await read(skill)).block).toBeUndefined();
+
+      editPolicy({ "*": "allow", skill: { librarian: "deny" } });
+
+      expect((await read(skill)).block).toBe(true);
+    });
+
+    it("stops prompting after an ask is edited to an allow", async () => {
+      const skill = writeSkill("skills/librarian/SKILL.md", "librarian");
+      const { read, prompts } = await startPrompt({
+        "*": "allow",
+        skill: { librarian: "ask" },
+      });
+      await read(skill);
+      expect(prompts).toHaveLength(1);
+
+      editPolicy({ "*": "allow" });
+
+      expect((await read(skill)).block).toBeUndefined();
+      expect(prompts).toHaveLength(1);
+    });
+  });
+});
+
 describe("self-protection: only a human approves an agent's edit to policy", () => {
   const allowAll = {
     permission: { "*": "allow", bash: { "*": "allow", "git push": "ask" } },
@@ -4295,6 +4543,40 @@ describe("self-protection: only a human approves an agent's edit to policy", () 
     rmSync(cwd, { recursive: true, force: true });
   });
 
+  it("denies the same edits in a project that is not trusted", async () => {
+    writeGlobalConfig(allowAll);
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-self-protection-cwd-"));
+    const pi = bootExtension(makeFakePi({ toolNames: ["bash", "edit"] }));
+    const ctx = makeBaseCtx(cwd, "untrusted-session", {
+      hasUI: false,
+      isProjectTrusted: false,
+    });
+    await fireSessionStart(pi, ctx);
+
+    expect(
+      await blocked(pi, ctx, "edit", {
+        path: join(cwd, ".pi", "agents", "reviewer.md"),
+      }),
+    ).toBe(true);
+    expect(
+      await blocked(pi, ctx, "edit", { path: join(cwd, "src", "x.ts") }),
+    ).toBe(false);
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it("denies an agent's launch of pi with any flag this extension registers", async () => {
+    const { pi, ctx, cwd } = await bootHeadless();
+
+    expect([...pi.flags.keys()]).not.toEqual([]);
+    for (const flag of pi.flags.keys()) {
+      expect(
+        await blocked(pi, ctx, "bash", { command: `pi --${flag} -p hi` }),
+      ).toBe(true);
+    }
+    expect(await blocked(pi, ctx, "bash", { command: "pi -p hi" })).toBe(false);
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
   it("is not answered by auto-approve, which still answers an ordinary ask", async () => {
     const { pi, ctx, cwd } = await bootHeadless({ "auto-approve": true });
 
@@ -4326,5 +4608,35 @@ describe("self-protection: only a human approves an agent's edit to policy", () 
       selfProtection: "policy-file",
     });
     rmSync(cwd, { recursive: true, force: true });
+  });
+});
+
+describe("a tool path through a link inside the working directory", () => {
+  it("is gated as external when the link leads out of it", async () => {
+    writeGlobalConfig({
+      permission: { "*": "allow", external_directory: { "*": "deny" } },
+    });
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-perm-link-cwd-")));
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "pi-perm-out-")));
+    writeFileSync(join(outside, "x.txt"), "x");
+    writeFileSync(join(cwd, "own.txt"), "x");
+    symlinkSync(outside, join(cwd, "link"));
+    const pi = bootExtension(makeFakePi({ toolNames: ["read"] }));
+    const ctx = makeChildCtx(cwd, "link-session");
+    await fireSessionStart(pi, ctx);
+    const read = async (path: string): Promise<boolean> => {
+      const result = (await pi.fire(
+        "tool_call",
+        { toolName: "read", toolCallId: "tc-link", input: { path } },
+        ctx,
+      )) as { block?: true } | undefined;
+      return result?.block === true;
+    };
+
+    expect(await read(join(cwd, "link", "x.txt"))).toBe(true);
+    expect(await read(join(cwd, "own.txt"))).toBe(false);
+
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   });
 });

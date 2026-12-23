@@ -9,7 +9,6 @@ import {
   type ProtectedRoot,
   projectSelfProtectedRoots,
 } from "#src/config/extension-paths";
-import type { SkillPromptEntry } from "#src/exposure/skill-prompt-sanitizer";
 import {
   ToolSurfaceBaseline,
   type ToolSurfaceObservation,
@@ -19,6 +18,7 @@ import type { ToolCallGateInputs } from "#src/handlers/gates/tool-call-gate-pipe
 import type { PathFlavor } from "#src/path/path-flavor";
 import { PathNormalizer } from "#src/path/path-normalizer";
 import type { InfrastructureReadScope } from "#src/path/pi-infrastructure-read";
+import type { SkillLocation } from "#src/path/skill-files";
 import type { ScopedPermissionManager } from "#src/policy/permission-manager";
 import {
   resolveToolPreviewLimits,
@@ -46,7 +46,7 @@ import type { SessionRules } from "./session-rules";
  */
 export class PermissionSession implements ToolCallGateInputs {
   private context: ExtensionContext | null = null;
-  private skillEntries: SkillPromptEntry[] = [];
+  private skillEntries: readonly SkillLocation[] = [];
   private knownAgentName: string | null = null;
   private pathNormalizer: PathNormalizer;
   private readonly toolSurfaceBaseline = new ToolSurfaceBaseline();
@@ -146,9 +146,10 @@ export class PermissionSession implements ToolCallGateInputs {
       projectTrusted ? this.context?.cwd : undefined,
     );
     this.skillEntries = [];
-    // The tool-surface baseline deliberately survives a reload: a reload is
-    // when a relaxed policy arrives, and reseeding from the already-filtered
-    // active set would strand the tool it just un-denied (#873).
+    // Constraint: the tool-surface baseline deliberately survives a reload. A
+    // reload is when a relaxed policy arrives, and reseeding from the
+    // already-filtered active set would strand the tool it just un-denied
+    // (#873).
   }
 
   // ── Tool surface ───────────────────────────────────────────────────────
@@ -167,11 +168,11 @@ export class PermissionSession implements ToolCallGateInputs {
 
   // ── Skill entries ──────────────────────────────────────────────────────
 
-  getActiveSkillEntries(): SkillPromptEntry[] {
+  getActiveSkillEntries(): readonly SkillLocation[] {
     return this.skillEntries;
   }
 
-  setActiveSkillEntries(entries: SkillPromptEntry[]): void {
+  setActiveSkillEntries(entries: readonly SkillLocation[]): void {
     this.skillEntries = entries;
   }
 

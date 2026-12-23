@@ -1,7 +1,5 @@
-import { dirname } from "node:path";
-
-import type { PathNormalizer } from "#src/path/path-normalizer";
-import type { PermissionCheckResult, PermissionState } from "#src/types";
+import type { SkillLocation } from "#src/path/skill-files";
+import type { PermissionCheckResult } from "#src/types";
 
 /**
  * Narrow interface for the raw (no-session-rules) permission checker used by
@@ -26,19 +24,6 @@ type ParsedSkillPromptEntry = {
   name: string;
   description: string;
   location: string;
-};
-
-export type SkillPromptEntry = {
-  name: string;
-  description: string;
-  location: string;
-  state: PermissionState;
-  /** The rule origin of the rule the skill resolved to. */
-  origin: PermissionCheckResult["origin"];
-  /** Set when the fail-closed floor rewrote that rule. */
-  ruleFloor?: PermissionCheckResult["ruleFloor"];
-  normalizedLocation: string;
-  normalizedBaseDir: string;
 };
 
 export type SkillPromptSection = {
@@ -116,78 +101,15 @@ export function parseAllSkillPromptSections(
   return sections;
 }
 
-/** What a skill resolved to: the action and the origin of the rule that set it. */
-type SkillPermission = Pick<
-  PermissionCheckResult,
-  "state" | "origin" | "ruleFloor"
->;
-
-function resolveSkillPermission(
-  skillName: string,
-  permissionManager: SkillPermissionChecker,
-  agentName: string | null,
-  cache: Map<string, SkillPermission>,
-): SkillPermission {
-  const cached = cache.get(skillName);
-  if (cached) {
-    return cached;
-  }
-
-  const { state, origin, ruleFloor } = permissionManager.checkPermission(
-    "skill",
-    { name: skillName },
-    agentName ?? undefined,
-  );
-  const permission: SkillPermission =
-    ruleFloor === undefined ? { state, origin } : { state, origin, ruleFloor };
-  cache.set(skillName, permission);
-  return permission;
-}
-
-function createResolvedSkillEntry(
-  entry: ParsedSkillPromptEntry,
-  { state, origin, ruleFloor }: SkillPermission,
-  normalizer: PathNormalizer,
-): SkillPromptEntry {
-  return {
-    name: entry.name,
-    description: entry.description,
-    location: entry.location,
-    state,
-    origin,
-    ...(ruleFloor === undefined ? {} : { ruleFloor }),
-    normalizedLocation: normalizer.comparableValue(entry.location),
-    normalizedBaseDir: normalizer.comparableValue(dirname(entry.location)),
-  };
-}
-
 /**
- * The skills listed in the prompt's `<available_skills>` catalogues that
- * policy does not deny, in catalogue order: what skill path matching may
- * treat as a skill's files. Edits no prompt text.
+ * The skills the prompt's `<available_skills>` catalogues list, in catalogue
+ * order, whatever policy says of them: a denied skill's files are the ones a
+ * read must be checked against.
  */
-export function visibleSkillPromptEntries(
-  prompt: string,
-  permissionManager: SkillPermissionChecker,
-  agentName: string | null,
-  normalizer: PathNormalizer,
-): SkillPromptEntry[] {
-  const permissionCache = new Map<string, SkillPermission>();
+export function listedSkills(prompt: string): SkillLocation[] {
   return parseAllSkillPromptSections(prompt)
     .flatMap((section) => section.entries)
-    .map((entry) =>
-      createResolvedSkillEntry(
-        entry,
-        resolveSkillPermission(
-          entry.name,
-          permissionManager,
-          agentName,
-          permissionCache,
-        ),
-        normalizer,
-      ),
-    )
-    .filter((entry) => entry.state !== "deny");
+    .map(({ name, location }) => ({ name, filePath: location }));
 }
 
 /**
@@ -201,52 +123,12 @@ export function withoutDeniedSkills<T extends { readonly name: string }>(
   permissionManager: SkillPermissionChecker,
   agentName: string | null,
 ): T[] {
-  const permissionCache = new Map<string, SkillPermission>();
   return skills.filter(
-    (skill) =>
-      resolveSkillPermission(
-        skill.name,
-        permissionManager,
-        agentName,
-        permissionCache,
+    ({ name }) =>
+      permissionManager.checkPermission(
+        "skill",
+        { name },
+        agentName ?? undefined,
       ).state !== "deny",
   );
-}
-
-export function findSkillPathMatch(
-  normalizedPath: string,
-  entries: readonly SkillPromptEntry[],
-  normalizer: PathNormalizer,
-): SkillPromptEntry | null {
-  if (!normalizedPath || entries.length === 0) {
-    return null;
-  }
-
-  for (const entry of entries) {
-    if (
-      entry.normalizedLocation &&
-      normalizedPath === entry.normalizedLocation
-    ) {
-      return entry;
-    }
-  }
-
-  let bestMatch: SkillPromptEntry | null = null;
-  for (const entry of entries) {
-    if (
-      !entry.normalizedBaseDir ||
-      !normalizer.isWithinDirectory(normalizedPath, entry.normalizedBaseDir)
-    ) {
-      continue;
-    }
-
-    if (
-      !bestMatch ||
-      entry.normalizedBaseDir.length > bestMatch.normalizedBaseDir.length
-    ) {
-      bestMatch = entry;
-    }
-  }
-
-  return bestMatch;
 }

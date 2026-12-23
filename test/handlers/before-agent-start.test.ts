@@ -353,27 +353,65 @@ describe("AgentPrepHandler.handle", () => {
       ]);
     });
 
-    it("stores only the visible skills for path matching", async () => {
-      const { handler, permissionManager, session } = makeSetup();
-      denySkill(permissionManager, "secret");
-      const spy = vi.spyOn(session, "setActiveSkillEntries");
+    describe("stored for path matching", () => {
+      it("keeps a denied skill it removes from the prompt options", async () => {
+        const { handler, permissionManager, session } = makeSetup();
+        denySkill(permissionManager, "secret");
+        // No catalogue in the rendered prompt, as on the turn `read` returns
+        // from a full denial.
+        const event = makeEvent("You are an assistant.", {
+          skills: [makeSkill("secret"), makeSkill("open")],
+        });
 
-      await handler.handle(
-        skillEvent([makeSkill("secret"), makeSkill("open")]),
-        makeCtx(),
-      );
+        await handler.handle(event, makeCtx());
 
-      expect(spy.mock.calls.at(-1)?.[0].map((entry) => entry.name)).toEqual([
-        "open",
-      ]);
+        expect(event.systemPromptOptions.skills.map((s) => s.name)).toEqual([
+          "open",
+        ]);
+        expect(session.getActiveSkillEntries().map((s) => s.name)).toEqual([
+          "secret",
+          "open",
+        ]);
+      });
+
+      it("keeps a skill Pi does not list in the prompt", async () => {
+        const { handler, session } = makeSetup();
+
+        await handler.handle(
+          skillEvent([
+            makeSkill("manual-only", { disableModelInvocation: true }),
+          ]),
+          makeCtx(),
+        );
+
+        expect(session.getActiveSkillEntries().map((s) => s.name)).toEqual([
+          "manual-only",
+        ]);
+      });
+
+      it("keeps a denied skill only an operator's own text names", async () => {
+        const { handler, permissionManager, session } = makeSetup();
+        denySkill(permissionManager, "secret");
+
+        await handler.handle(
+          makeEvent(formatSkillsForPrompt([makeSkill("secret")])),
+          makeCtx(),
+        );
+
+        expect(session.getActiveSkillEntries()).toEqual([
+          { name: "secret", filePath: "/skills/secret/SKILL.md" },
+        ]);
+      });
     });
   });
 
-  it("stores resolved skill entries on the session", async () => {
+  it("forgets the last prompt's skills when a prompt has none", async () => {
     const { handler, session } = makeSetup();
-    const spy = vi.spyOn(session, "setActiveSkillEntries");
+    await handler.handle(skillEvent([makeSkill("open")]), makeCtx());
+
     await handler.handle(makeEvent(), makeCtx());
-    expect(spy).toHaveBeenCalledWith(expect.any(Array));
+
+    expect(session.getActiveSkillEntries()).toEqual([]);
   });
 
   it.each([true, false])(
@@ -399,8 +437,13 @@ describe("AgentPrepHandler.handle", () => {
       expect(session.resolveAgentName(ctx)).toBe("worker");
       expect(toolRegistry.getActive()).toEqual([]);
       expect(
-        session.getActiveSkillEntries().map((entry) => entry.location),
-      ).toEqual([skills[0].filePath]);
+        session.getActiveSkillEntries().map((entry) => entry.filePath),
+      ).toEqual(
+        // Pi's own list and the rendered catalogue each contribute the skill.
+        withOptions
+          ? ["/skills/open/SKILL.md", "/skills/open/SKILL.md"]
+          : ["/skills/open/SKILL.md"],
+      );
       expect(result).toEqual({});
     },
   );
