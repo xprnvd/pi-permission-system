@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { ResolvedAccessIntent } from "#src/access-intent/access-intent";
 import {
+  type NormalizedInput,
   normalizeBashCommand,
   normalizeInput,
 } from "#src/access-intent/input-normalizer";
@@ -34,8 +35,9 @@ import {
   type Ruleset,
   type ScopeName,
 } from "./rule";
+import { NO_SUSPENSION, type RuleSuspension } from "./rule-suspension";
 import { listRulesInEffect, type RuleInEffect } from "./rules-in-effect";
-import { composeScopes } from "./scope-composition";
+import { type ComposedRule, composeScopes } from "./scope-composition";
 import {
   composeRuleset,
   synthesizeBaseline,
@@ -54,10 +56,15 @@ type FileCacheEntry<TValue> = {
 
 type ResolvedPermissions = {
   /**
-   * Fully composed ruleset: synthesized defaults → baseline → config.
-   * Session rules are appended at call-time inside check().
+   * Fully composed ruleset: synthesized defaults → baseline → config, without
+   * the suspended rules. Session rules are appended at call-time inside
+   * check().
    */
   composedRules: Ruleset;
+  /** What `composedRules` would be were nothing suspended. */
+  rulesAsWritten: Ruleset;
+  /** The composed ruleset with each suspended rule in its place, for listing. */
+  composedEntries: ComposedRule[];
   /**
    * Non-global scopes whose config file failed to load or validate. When
    * non-empty the composed ruleset has been floored allow→ask (#646); the
@@ -94,6 +101,14 @@ export interface ScopedPermissionManager {
     intent: ResolvedAccessIntent,
     sessionRules?: Ruleset,
   ): PermissionCheckResult;
+  /**
+   * The rule that would decide `intent` were nothing suspended, and whether it
+   * is suspended.
+   */
+  ruleDecidingAsWritten(
+    intent: ResolvedAccessIntent,
+    sessionRules?: Ruleset,
+  ): ComposedRule;
   getToolPermission(toolName: string, agentName?: string): PermissionState;
   isToolFullyDenied(toolName: string, agentName?: string): boolean;
   denyPatternsCoveredBy(
@@ -124,12 +139,15 @@ export interface PermissionManagerOptions {
    * loader from `agentDir`. Production passes the reader `ConfigStore` shares.
    */
   configFiles?: ConfigFileSource;
+  /** Which config rules the session suspended; none by default. */
+  suspension?: RuleSuspension;
 }
 
 export class PermissionManager implements ScopedPermissionManager {
   private readonly agentDir: string | undefined;
   private readonly flavor: PathFlavor;
   private readonly configFiles: ConfigFileSource;
+  private readonly suspension: RuleSuspension;
   private loader: PolicyLoader;
   private readonly resolvedPermissionsCache = new Map<
     string,
@@ -140,6 +158,7 @@ export class PermissionManager implements ScopedPermissionManager {
     this.agentDir = options.agentDir;
     this.flavor = options.flavor ?? posixPathFlavor;
     this.configFiles = options.configFiles ?? new ConfigFileReader();
+    this.suspension = options.suspension ?? NO_SUSPENSION;
     this.loader =
       options.policyLoader ??
       new FilePolicyLoader(
@@ -203,14 +222,20 @@ export class PermissionManager implements ScopedPermissionManager {
 
   private resolvePermissions(agentName?: string): ResolvedPermissions {
     const cacheKey = agentName ?? "__global__";
-    const stamp = this.loader.getCacheStamp(agentName);
+    // Constraint: the suspension's revision is part of the stamp. Without it a
+    // restored deny would stay lifted until a policy file next changed.
+    const stamp = JSON.stringify([
+      this.loader.getCacheStamp(agentName),
+      this.suspension.revision,
+    ]);
     const cached = this.resolvedPermissionsCache.get(cacheKey);
     if (cached?.stamp === stamp) {
       return cached.value;
     }
 
     const scopes = this.loader.loadScopes(agentName);
-    const composed = composeScopes(scopes);
+    const composed = composeScopes(scopes, this.suspension);
+    const asWritten = composeScopes(scopes);
 
     // The universal "*" feeds synthesizeDefaults() only — it is not a config
     // rule, so extension tools fall through to source:"default".
@@ -219,13 +244,13 @@ export class PermissionManager implements ScopedPermissionManager {
       origin: { layer: "default" },
     };
 
-    // The baseline reads the rules as written, so a relocated `allow` on one Pi
-    // MCP tool does not newly open the proxy's discovery targets.
-    const composedRules = composeRuleset(
-      synthesizeDefaults(universalFallback.action, universalFallback.origin),
-      synthesizeBaseline(composed.writtenRules),
-      composed.rules,
+    const defaults = synthesizeDefaults(
+      universalFallback.action,
+      universalFallback.origin,
     );
+    // The baseline reads the rules before relocation, so a relocated `allow` on
+    // one Pi MCP tool does not newly open the proxy's discovery targets.
+    const baseline = synthesizeBaseline(composed.writtenRules);
 
     // Fail closed when a flooring scope's config is invalid: floor every
     // `allow` (including one inherited from a lower scope) to `ask` so a
@@ -236,10 +261,14 @@ export class PermissionManager implements ScopedPermissionManager {
       )
       .map((scope) => scope.name);
 
-    const effectiveRules =
-      failClosedScopes.length > 0
-        ? floorAllowsToAsk(composedRules)
-        : composedRules;
+    const floor = (rules: Ruleset): Ruleset =>
+      failClosedScopes.length > 0 ? floorAllowsToAsk(rules) : rules;
+    const composedEntries = [
+      ...[...defaults, ...baseline].map((rule) => ({ rule, suspended: false })),
+      ...composed.entries,
+    ].flatMap(({ rule, suspended }) =>
+      floor([rule]).map((floored) => ({ rule: floored, suspended })),
+    );
 
     const scopeIssues = scopes.flatMap((scope) =>
       scope.file === null
@@ -250,7 +279,15 @@ export class PermissionManager implements ScopedPermissionManager {
     );
 
     const value: ResolvedPermissions = {
-      composedRules: effectiveRules,
+      composedRules: floor(composeRuleset(defaults, baseline, composed.rules)),
+      rulesAsWritten: floor(
+        composeRuleset(
+          defaults,
+          synthesizeBaseline(asWritten.writtenRules),
+          asWritten.rules,
+        ),
+      ),
+      composedEntries,
       failClosedScopes,
       scopeIssues,
       legacyMcpToolKeys: [...new Set(composed.relocatedMcpToolKeys)],
@@ -261,12 +298,13 @@ export class PermissionManager implements ScopedPermissionManager {
 
   /**
    * Every rule in effect for `agentName` with `sessionRules`, in evaluation
-   * order: the composed rules (the fail-closed floor applied), then the
-   * session rules (see {@link listRulesInEffect}).
+   * order: the composed rules (the fail-closed floor applied), a suspended one
+   * in the place it would hold, then the session rules (see
+   * {@link listRulesInEffect}).
    */
   rulesInEffect(sessionRules: Ruleset, agentName?: string): RuleInEffect[] {
-    const { composedRules } = this.resolvePermissions(agentName);
-    return listRulesInEffect(composedRules, sessionRules, this.flavor);
+    const { composedEntries } = this.resolvePermissions(agentName);
+    return listRulesInEffect(composedEntries, sessionRules, this.flavor);
   }
 
   /**
@@ -365,62 +403,72 @@ export class PermissionManager implements ScopedPermissionManager {
     sessionRules?: Ruleset,
   ): PermissionCheckResult {
     const { composedRules } = this.resolvePermissions(intent.agentName);
-    const resolveMatch = (surface: string, values: string[]): RuleMatch =>
-      evaluateWithSessionLayer(
-        surface,
-        values,
-        composedRules,
-        sessionRules ?? [],
-        this.flavor,
-      );
-
-    if (intent.kind === "path-values") {
-      const lookupValues =
-        intent.values.length > 0 ? [...intent.values] : ["*"];
+    const { surface, values, resultExtras } = this.lookupOf(intent);
+    const match = evaluateWithSessionLayer(
+      surface,
+      values,
+      composedRules,
+      sessionRules ?? [],
+      this.flavor,
+    );
+    if (intent.kind === "tool") {
       return shapeCheckResult(
-        resolveMatch(intent.surface, lookupValues),
-        intent.surface,
-        {},
-        intent.surface,
-        intent.surface,
-      );
-    }
-
-    if (intent.kind === "bash-command") {
-      const { surface, values, resultExtras } = normalizeBashCommand(
-        intent.command,
-        intent.spellings,
-      );
-      const match = resolveMatch(surface, values);
-      const result = shapeCheckResult(
         match,
         surface,
         resultExtras,
-        surface,
-        surface,
+        intent.surface.trim(),
+        intent.surface,
       );
-      // `values[0]` is the unit as typed, and the evaluator reports the first
-      // value the winning rule matches, so any other value is a spelling the
-      // typed text did not match.
-      return match.value === values[0]
-        ? result
-        : { ...result, matchedSpelling: match.value };
     }
-
-    // kind === "tool"
-    const toolName = intent.surface.trim();
-    const { surface, values, resultExtras } = normalizeInput(
-      toolName,
-      intent.input,
-      this.loader.getConfiguredMcpServerNames(),
-    );
-    return shapeCheckResult(
-      resolveMatch(surface, values),
+    const result = shapeCheckResult(
+      match,
       surface,
       resultExtras,
-      toolName,
-      intent.surface,
+      surface,
+      surface,
     );
+    // `values[0]` is the unit as typed, and the evaluator reports the first
+    // value the winning rule matches, so any other value is a spelling the
+    // typed text did not match.
+    return intent.kind === "path-values" || match.value === values[0]
+      ? result
+      : { ...result, matchedSpelling: match.value };
+  }
+
+  ruleDecidingAsWritten(
+    intent: ResolvedAccessIntent,
+    sessionRules?: Ruleset,
+  ): ComposedRule {
+    const { rulesAsWritten } = this.resolvePermissions(intent.agentName);
+    const { surface, values } = this.lookupOf(intent);
+    const { rule } = evaluateWithSessionLayer(
+      surface,
+      values,
+      rulesAsWritten,
+      sessionRules ?? [],
+      this.flavor,
+    );
+    return { rule, suspended: this.suspension.isSuspended(rule) };
+  }
+
+  /** The surface and candidate values `intent` is evaluated with. */
+  private lookupOf(intent: ResolvedAccessIntent): NormalizedInput {
+    switch (intent.kind) {
+      case "path-values":
+        return {
+          surface: intent.surface,
+          values: intent.values.length > 0 ? [...intent.values] : ["*"],
+          resultExtras: {},
+        };
+      case "bash-command":
+        return normalizeBashCommand(intent.command, intent.spellings);
+      case "tool":
+        return normalizeInput(
+          intent.surface.trim(),
+          intent.input,
+          this.loader.getConfiguredMcpServerNames(),
+        );
+    }
   }
 }
 
